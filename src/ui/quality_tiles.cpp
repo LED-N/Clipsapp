@@ -13,6 +13,12 @@ void QualityTile::paintEvent(QPaintEvent*) {
     const bool on = isChecked(), over = underMouse() && isEnabled();
     painter.setPen(QPen(on ? tk::accent : over ? tk::lineHover : tk::line, 1)); painter.setBrush(on ? tk::accentSoft : over ? tk::surface : tk::field);
     painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
+    if(height()<=40) {
+        painter.setFont(uiFont(14,on?QFont::DemiBold:QFont::Normal));
+        painter.setPen(on?tk::accent:tk::text);
+        painter.drawText(rect(),Qt::AlignCenter,m_title);
+        return;
+    }
     const QColor mark = on ? tk::accent : over ? tk::text2 : tk::text3; const double right = width() - 12; double used = 0;
     if (!m_screen.isEmpty()) {
         used = m_screen.width(); const QRectF screen(right - m_screen.width(), (height() - m_screen.height()) / 2.0 - 2, m_screen.width(), m_screen.height());

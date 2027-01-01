@@ -1,6 +1,7 @@
 #include "gpu_video.h"
 #include <QtGlobal>
 #ifdef Q_OS_WIN
+#include "platform/windows_com.h"
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d11_4.h>
@@ -9,6 +10,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <thread>
 extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
@@ -17,16 +19,6 @@ extern "C" {
 
 namespace clipsapp {
 namespace {
-template<class T> struct Com {
-    T* p = nullptr;
-    Com() = default;
-    Com(const Com&) = delete;
-    Com& operator=(const Com&) = delete;
-    ~Com() { reset(); }
-    void reset() { if (p) p->Release(); p = nullptr; }
-    T** out() { reset(); return &p; }
-    T* operator->() const { return p; }
-};
 // One triangle that covers the window, and the picture of the interface laid over the image.
 const char shaders[] =
     "struct Corner { float4 position : SV_Position; float2 at : TEXCOORD0; };\n"
@@ -179,8 +171,13 @@ struct GpuOutput::Impl {
     }
 };
 GpuOutput::GpuOutput(std::shared_ptr<GpuVideo> video, void* window) : m_impl(std::make_unique<Impl>()) { m_impl->gpu = video->impl(); m_impl->video = std::move(video); m_impl->window = static_cast<HWND>(window); }
-// The device outlives the lock taken here: the last window may be the last to hold it.
-GpuOutput::~GpuOutput() { const auto video = m_impl->video; std::lock_guard guard(*m_impl->gpu->lock); m_impl->frame.reset(); m_impl.reset(); }
+// The device outlives the lock taken here: the last window may be the last to hold it. Closing a device that has
+// decoded a clip can take the driver more than a second, so that is done away from the thread of the interface.
+GpuOutput::~GpuOutput() {
+    auto video = m_impl->video;
+    { std::lock_guard guard(*m_impl->gpu->lock); m_impl->frame.reset(); m_impl.reset(); }
+    std::thread([video = std::move(video)]() mutable { video.reset(); }).detach();
+}
 bool GpuOutput::valid() const { std::lock_guard guard(*m_impl->gpu->lock); return m_impl->chain.p && !m_impl->failed; }
 quint64 GpuOutput::presented() const { return m_impl->presented; }
 void GpuOutput::resize(QSize size) {

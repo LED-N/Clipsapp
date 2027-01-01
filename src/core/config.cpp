@@ -1,4 +1,6 @@
 #include "config.h"
+#include "core/i18n.h"
+#include "variant.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QJsonArray>
@@ -24,32 +26,34 @@ QString sourceKindLabel(SourceKind kind) {
     switch (kind) {
     case SourceKind::Microphone: return QStringLiteral("Microphone");
     case SourceKind::Application: return QStringLiteral("Application");
-    case SourceKind::Output: return QStringLiteral("Sortie audio");
-    case SourceKind::ApplicationMix: return QStringLiteral("Applications sauf exclusions");
+    case SourceKind::Output: return trText("Sortie audio");
+    case SourceKind::ApplicationMix: return trText("Applications sauf exclusions");
     }
     return {};
 }
 AppConfig AppConfig::defaults() {
     AppConfig config;
     const QString movies = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
-    config.libraryPath = QDir(movies.isEmpty() ? QDir::homePath() : movies).filePath("Clipsapp");
+    config.libraryPath = QDir(movies.isEmpty() ? QDir::homePath() : movies).filePath(appName());
+    if (labBuild()) { config.checkUpdates = false; config.startMenuShortcut = false; }
     RecordingProfile profile;
     profile.id = newId();
-    profile.name = QStringLiteral("Principal");
-    for (const auto& name : {QStringLiteral("Micro"), QStringLiteral("Jeu"), QStringLiteral("Discord")}) {
+    profile.name = trText("Principal");
+    for (const auto kind : {SourceKind::Microphone, SourceKind::ApplicationMix, SourceKind::Application}) {
+        const auto name = kind == SourceKind::Microphone ? trText("Micro") : kind == SourceKind::ApplicationMix ? trText("Jeu") : QStringLiteral("Discord");
         AudioTrack track {newId(), name};
         profile.tracks.append(track);
         AudioSource source;
         source.id = newId(); source.name = name; source.trackId = track.id;
-        source.kind = name == QStringLiteral("Micro") ? SourceKind::Microphone : SourceKind::Application;
+        source.kind = kind;
         source.enabled = source.kind == SourceKind::Microphone;
-        if (name == QStringLiteral("Jeu")) {
-            source.kind = SourceKind::ApplicationMix; source.enabled = true;
-            source.targetId = "@applications"; source.targetLabel = QStringLiteral("Toutes les applications sauf exclusions");
+        if (kind == SourceKind::ApplicationMix) {
+            source.enabled = true;
+            source.targetId = "@applications"; source.targetLabel = trText("Toutes les applications sauf exclusions");
         }
         if (source.kind == SourceKind::Microphone) {
             source.targetId = "@default";
-            source.targetLabel = QStringLiteral("Microphone par défaut");
+            source.targetLabel = trText("Microphone par défaut");
         }
         profile.sources.append(source);
     }
@@ -100,55 +104,120 @@ QString replayDiskFolder(const ReplaySettings& replay) {
 bool suggestsDiskBuffer(const RecordingProfile& profile, qint64 physicalMemoryBytes) {
     return physicalMemoryBytes > 0 && usualBufferMiB(profile).high * 1048576.0 > std::min(diskBufferMemoryShare * double(physicalMemoryBytes), diskBufferMemoryCeilingMiB * 1048576.0);
 }
+static bool regionConflict(const AppConfig& config) {
+    if (config.regionHotkey.isEmpty()) return false;
+    const auto same = [&](const QString& other) { return !other.compare(config.regionHotkey, Qt::CaseInsensitive); };
+    if (same(config.screenshotHotkey) || same(config.bookmarkHotkey) || same(config.recordHotkey)) return true;
+    for (const auto& p : config.profiles) if (same(p.replay.hotkey)) return true;
+    return false;
+}
+int PadButtons::supported(const QString& model) {
+    if (model=="xbox") return commonMask;
+    if (model=="steam") return commonMask|steamMask;
+    if (model=="ps") return commonMask|sonyMask;
+    if (model=="ds4") return commonMask|(sonyMask & ~(1<<20)); // no DualSense mic button
+    return 0;
+}
+bool PadButtons::validId(const QString& id) {
+    static const QRegularExpression format(QStringLiteral("^(?:ps|ds4|xbox|steam)(?::[a-z0-9-]{1,64})?$"));
+    return format.match(id).hasMatch();
+}
+bool AppConfig::attachPad(const QString& id) {
+    // A profile prepared offline belongs to the first matching controller.
+    // Convert it once instead of also applying it to every identical model.
+    const auto model=id.section(':',0,0);
+    if (model==id || !padBindings.contains(model) || padBindings.contains(id) || !PadButtons::validId(id)) return false;
+    const auto buttons=padBindings.take(model);
+    padBindings.insert(id,buttons);
+    if (preferredPad==model) preferredPad=id;
+    return true;
+}
+PadButtons resolvePad(const QString& id,const PadBindings& bindings,PadButtons legacy) {
+    const auto model=id.section(':',0,0);
+    const auto allowed=PadButtons::supported(model);
+    if (!allowed) return {};
+    for (const auto& key:{id,model}) {
+        const auto it=bindings.constFind(key);
+        if (it!=bindings.cend()) return *it;
+    }
+    // Only the old shared format needs inference. If one binding identifies
+    // its hardware (e.g. L5 + R5), keep its companion View on that family too.
+    const auto specific=(legacy.replay|legacy.screenshot)&~PadButtons::commonMask;
+    if (specific && !(specific&allowed)) return {};
+    const auto compatible=[allowed](int mask){return (mask&~allowed) ? 0 : mask;};
+    return {compatible(legacy.replay),compatible(legacy.screenshot)};
+}
 QStringList AppConfig::validationErrors() const {
     QStringList errors;
-    if (libraryPath.trimmed().isEmpty() || !QDir::isAbsolutePath(libraryPath)) errors << QStringLiteral("Choisissez un dossier de clips avec un chemin absolu.");
-    if (!QStringList{"off", "launch", "games"}.contains(autoReplay)) errors << QStringLiteral("Mode de replay automatique inconnu.");
-    if (replayGames.size() > 64) errors << QStringLiteral("Le replay automatique suit 64 jeux au plus.");
-    if (gameMixes.size() > 200) errors << QStringLiteral("Les volumes habituels sont retenus pour 200 jeux au plus.");
-    if (screenshotSoundVolume < 0 || screenshotSoundVolume > 100) errors << QStringLiteral("Le volume du son des screenshots doit être compris entre 0 et 100.");
-    if (recordSoundVolume < 0 || recordSoundVolume > 100) errors << QStringLiteral("Le volume du son de l'enregistrement doit être compris entre 0 et 100.");
-    if (!recordHotkey.isEmpty() && recordHotkey.compare(screenshotHotkey, Qt::CaseInsensitive) == 0) errors << QStringLiteral("Le raccourci de l'enregistrement doit être différent de celui des screenshots.");
-    if (profiles.isEmpty() || !activeProfile()) errors << QStringLiteral("Le profil actif est absent.");
+    if (libraryPath.trimmed().isEmpty() || !QDir::isAbsolutePath(libraryPath)) errors << trText("Choisissez un dossier de clips avec un chemin absolu.");
+    if (!QStringList{"off", "launch", "games"}.contains(autoReplay)) errors << trText("Mode de replay automatique inconnu.");
+    if (replayGames.size() > 64) errors << trText("Le replay automatique suit 64 jeux au plus.");
+    if (gameMixes.size() > 200) errors << trText("Les volumes habituels sont retenus pour 200 jeux au plus.");
+    if (screenshotSoundVolume < 0 || screenshotSoundVolume > 100) errors << trText("Le volume du son des screenshots doit être compris entre 0 et 100.");
+    if (recordSoundVolume < 0 || recordSoundVolume > 100) errors << trText("Le volume du son de l'enregistrement doit être compris entre 0 et 100.");
+    if (regionConflict(*this)) errors << trText("Choisissez une touche distincte pour la capture de zone.");
+    const auto validatePad=[&errors](PadButtons keys,int allowed) {
+        const auto invalid=[allowed](int buttons) {
+            return (buttons&~allowed) || (buttons&3)==3 || (buttons&12)==12 ||
+                ((buttons&PadButtons::sonyMask) && (buttons&PadButtons::steamMask));
+        };
+        if (invalid(keys.screenshot)) errors << trText("Combinaison manette de capture invalide.");
+        const int common=keys.screenshot&keys.replay;
+        if (common && (common==keys.screenshot || common==keys.replay))
+            errors << trText("Les raccourcis manette se chevauchent. Choisissez des touches ou des combinaisons distinctes.");
+        if (invalid(keys.replay)) errors << trText("Combinaison de manette invalide.");
+    };
+    validatePad({replayButtons,screenshotButtons},PadButtons::commonMask|PadButtons::sonyMask|PadButtons::steamMask);
+    for (auto it=padBindings.cbegin();it!=padBindings.cend();++it) {
+        if (!PadButtons::validId(it.key())) { errors << trText("Identifiant de manette invalide."); break; }
+        validatePad(*it,PadButtons::supported(it.key().section(':',0,0)));
+    }
+    if (!recordHotkey.isEmpty() && recordHotkey.compare(screenshotHotkey, Qt::CaseInsensitive) == 0) errors << trText("Le raccourci de l'enregistrement doit être différent de celui des screenshots.");
+    if (!bookmarkHotkey.isEmpty()) {
+        bool taken = bookmarkHotkey.compare(screenshotHotkey, Qt::CaseInsensitive) == 0 || bookmarkHotkey.compare(recordHotkey, Qt::CaseInsensitive) == 0;
+        for (const auto& profile : profiles) taken |= bookmarkHotkey.compare(profile.replay.hotkey, Qt::CaseInsensitive) == 0;
+        if (taken) errors << trText("Le raccourci des signets doit être différent de ceux du replay, des screenshots et de l'enregistrement.");
+    }
+    if (profiles.isEmpty() || !activeProfile()) errors << trText("Le profil actif est absent.");
     QSet<QString> profileIds;
     for (const auto& profile : profiles) {
         const QString prefix = profile.name + ": ";
-        if (profile.id.isEmpty() || profileIds.contains(profile.id)) errors << QStringLiteral("Identifiant de profil absent ou dupliqué.");
+        if (profile.id.isEmpty() || profileIds.contains(profile.id)) errors << trText("Identifiant de profil absent ou dupliqué.");
         profileIds.insert(profile.id);
-        if (profile.name.trimmed().isEmpty()) errors << QStringLiteral("Un profil doit avoir un nom.");
-        if (!QList<int>{30, 60, 120, 144}.contains(profile.video.fps)) errors << prefix + QStringLiteral("La fréquence doit être de 30, 60, 120 ou 144 FPS.");
+        if (profile.name.trimmed().isEmpty()) errors << trText("Un profil doit avoir un nom.");
+        if (!QList<int>{30, 60, 120, 144}.contains(profile.video.fps)) errors << prefix + trText("La fréquence doit être de 30, 60, 120 ou 144 FPS.");
         const auto& v = profile.video;
-        if (!((v.width == 1920 && v.height == 1080) || (v.width == 2560 && v.height == 1440) || (v.width == 3840 && v.height == 2160))) errors << prefix + QStringLiteral("Résolution non prise en charge.");
-        if (v.bitrateMbps < 5 || v.bitrateMbps > 300) errors << prefix + QStringLiteral("Le débit doit être compris entre 5 et 300 Mbit/s.");
-        if (v.rateControl != "bitrate" && v.rateControl != "quality") errors << prefix + QStringLiteral("Mode de débit inconnu.");
-        if (v.quality < 10 || v.quality > 30) errors << prefix + QStringLiteral("Le niveau de qualité doit être compris entre 10 et 30.");
-        if (v.effort != "fast" && v.effort != "thorough") errors << prefix + QStringLiteral("Effort d'encodage inconnu.");
-        if (!QStringList{QString(), "light", "balanced", "high"}.contains(v.preset)) errors << prefix + QStringLiteral("Préréglage de qualité inconnu.");
-        if (v.codec != "h264" && v.codec != "hevc") errors << prefix + QStringLiteral("Codec inconnu.");
-        if (!QStringList{"auto", "nvenc", "amf", "mf", "vaapi"}.contains(v.encoder)) errors << prefix + QStringLiteral("Encodeur inconnu.");
-        if (profile.replay.durationSeconds < 15 || profile.replay.durationSeconds > 600) errors << prefix + QStringLiteral("La durée doit être comprise entre 15 et 600 secondes.");
-        if (profile.replay.memoryLimitMiB < 128 || profile.replay.memoryLimitMiB > 8192) errors << prefix + QStringLiteral("La limite de mémoire doit être comprise entre 128 et 8192 Mio.");
-        if (profile.replay.storage != "memory" && profile.replay.storage != "disk") errors << prefix + QStringLiteral("Emplacement du buffer inconnu.");
-        if (profile.replay.diskLimitMiB < 1024 || profile.replay.diskLimitMiB > 262144) errors << prefix + QStringLiteral("Le plafond du buffer sur disque doit être compris entre 1 et 256 Gio.");
-        if (!profile.replay.diskFolder.isEmpty() && !QDir::isAbsolutePath(profile.replay.diskFolder)) errors << prefix + QStringLiteral("Choisissez un dossier du buffer avec un chemin absolu.");
+        if (!((v.width == 1920 && v.height == 1080) || (v.width == 2560 && v.height == 1440) || (v.width == 3840 && v.height == 2160))) errors << prefix + trText("Résolution non prise en charge.");
+        if (v.bitrateMbps < 5 || v.bitrateMbps > 300) errors << prefix + trText("Le débit doit être compris entre 5 et 300 Mbit/s.");
+        if (v.rateControl != "bitrate" && v.rateControl != "quality") errors << prefix + trText("Mode de débit inconnu.");
+        if (v.quality < 10 || v.quality > 30) errors << prefix + trText("Le niveau de qualité doit être compris entre 10 et 30.");
+        if (v.effort != "fast" && v.effort != "thorough") errors << prefix + trText("Effort d'encodage inconnu.");
+        if (!QStringList{QString(), "light", "balanced", "high"}.contains(v.preset)) errors << prefix + trText("Préréglage de qualité inconnu.");
+        if (v.codec != "h264" && v.codec != "hevc") errors << prefix + trText("Codec inconnu.");
+        if (!QStringList{"auto", "nvenc", "amf", "mf", "vaapi"}.contains(v.encoder)) errors << prefix + trText("Encodeur inconnu.");
+        if (profile.replay.durationSeconds < 15 || profile.replay.durationSeconds > 600) errors << prefix + trText("La durée doit être comprise entre 15 et 600 secondes.");
+        if (profile.replay.memoryLimitMiB < 128 || profile.replay.memoryLimitMiB > 8192) errors << prefix + trText("La limite de mémoire doit être comprise entre 128 et 8192 Mio.");
+        if (profile.replay.storage != "memory" && profile.replay.storage != "disk") errors << prefix + trText("Emplacement du buffer inconnu.");
+        if (profile.replay.diskLimitMiB < 1024 || profile.replay.diskLimitMiB > 262144) errors << prefix + trText("Le plafond du buffer sur disque doit être compris entre 1 et 256 Gio.");
+        if (!profile.replay.diskFolder.isEmpty() && !QDir::isAbsolutePath(profile.replay.diskFolder)) errors << prefix + trText("Choisissez un dossier du buffer avec un chemin absolu.");
         // One key pressed, one thing done: a shortcut that saved a clip and took a screenshot would do both.
-        if (!screenshotHotkey.isEmpty() && profile.replay.hotkey.compare(screenshotHotkey, Qt::CaseInsensitive) == 0) errors << prefix + QStringLiteral("Le raccourci des screenshots doit être différent de celui du replay.");
-        if (!recordHotkey.isEmpty() && profile.replay.hotkey.compare(recordHotkey, Qt::CaseInsensitive) == 0) errors << prefix + QStringLiteral("Le raccourci de l'enregistrement doit être différent de celui du replay.");
+        if (!screenshotHotkey.isEmpty() && profile.replay.hotkey.compare(screenshotHotkey, Qt::CaseInsensitive) == 0) errors << prefix + trText("Le raccourci des screenshots doit être différent de celui du replay.");
+        if (!recordHotkey.isEmpty() && profile.replay.hotkey.compare(recordHotkey, Qt::CaseInsensitive) == 0) errors << prefix + trText("Le raccourci de l'enregistrement doit être différent de celui du replay.");
         QSet<QString> trackIds;
         for (const auto& track : profile.tracks) {
-            if (track.id.isEmpty() || trackIds.contains(track.id) || track.name.trimmed().isEmpty()) errors << prefix + QStringLiteral("Une piste audio est invalide.");
+            if (track.id.isEmpty() || trackIds.contains(track.id) || track.name.trimmed().isEmpty()) errors << prefix + trText("Une piste audio est invalide.");
             trackIds.insert(track.id);
         }
         QSet<QString> sourceIds;
         int automaticSources = 0;
         for (const auto& source : profile.sources) {
-            if (source.id.isEmpty() || sourceIds.contains(source.id) || source.name.trimmed().isEmpty()) errors << prefix + QStringLiteral("Une source audio est invalide.");
+            if (source.id.isEmpty() || sourceIds.contains(source.id) || source.name.trimmed().isEmpty()) errors << prefix + trText("Une source audio est invalide.");
             sourceIds.insert(source.id);
-            if (!trackIds.contains(source.trackId)) errors << prefix + QStringLiteral("Une source référence une piste absente.");
+            if (!trackIds.contains(source.trackId)) errors << prefix + trText("Une source référence une piste absente.");
             if (source.kind == SourceKind::ApplicationMix && source.enabled) ++automaticSources;
-            if (source.excludedApplications.size() > 64) errors << prefix + QStringLiteral("Une source ne peut pas exclure plus de 64 applications.");
+            if (source.excludedApplications.size() > 64) errors << prefix + trText("Une source ne peut pas exclure plus de 64 applications.");
         }
-        if (automaticSources > 1) errors << prefix + QStringLiteral("Utilisez une seule source automatique pour éviter de doubler le son des applications.");
+        if (automaticSources > 1) errors << prefix + trText("Utilisez une seule source automatique pour éviter de doubler le son des applications.");
     }
     return errors;
 }
@@ -157,7 +226,12 @@ QJsonObject AppConfig::toJson() const {
     for (const auto& p : profiles) {
         QJsonArray tracks, sources;
         for (const auto& t : p.tracks) tracks.append(QJsonObject{{"id", t.id}, {"name", t.name}});
-        for (const auto& s : p.sources) sources.append(QJsonObject{{"id", s.id}, {"name", s.name}, {"kind", sourceKindKey(s.kind)}, {"targetId", s.targetId}, {"targetLabel", s.targetLabel}, {"trackId", s.trackId}, {"enabled", s.enabled}, {"excludedApplications", QJsonArray::fromStringList(s.excludedApplications)}, {"excludeSeparateApplications", s.excludeSeparateApplications}});
+        for (const auto& s : p.sources) {
+            auto entry=QJsonObject{{"id", s.id}, {"name", s.name}, {"kind", sourceKindKey(s.kind)}, {"targetId", s.targetId}, {"targetLabel", s.targetLabel}, {"trackId", s.trackId}, {"enabled", s.enabled}, {"excludedApplications", QJsonArray::fromStringList(s.excludedApplications)}, {"excludeSeparateApplications", s.excludeSeparateApplications}};
+            if (s.kind==SourceKind::Application && s.excludeFromMix.has_value())
+                entry.insert("excludeFromMix",*s.excludeFromMix);
+            sources.append(entry);
+        }
         profileArray.append(QJsonObject{
             {"id", p.id}, {"name", p.name}, {"gameName", p.gameName}, {"detectGame", p.detectGame},
             {"video", QJsonObject{{"targetId", p.video.targetId}, {"targetLabel", p.video.targetLabel}, {"width", p.video.width}, {"height", p.video.height}, {"fps", p.video.fps}, {"bitrateMbps", p.video.bitrateMbps}, {"rateControl", p.video.rateControl}, {"quality", p.video.quality}, {"effort", p.video.effort}, {"codec", p.video.codec}, {"encoder", p.video.encoder}, {"captureCursor", p.video.captureCursor}, {"preset", p.video.preset}}},
@@ -171,18 +245,54 @@ QJsonObject AppConfig::toJson() const {
     for (auto it = gameMixHistory.cbegin(); it != gameMixHistory.cend(); ++it) named.insert(it.key());
     for (auto it = gameMixDeclined.cbegin(); it != gameMixDeclined.cend(); ++it) named.insert(it.key());
     QJsonObject games; for (const auto& game : named) games.insert(game, QJsonObject{{"levels", levels(gameMixes.value(game))}, {"history", historyOf(gameMixHistory.value(game))}, {"declined", levels(gameMixDeclined.value(game))}});
-    return {{"mix", QJsonObject{{"levels", levels(defaultMix)}, {"history", historyOf(mixHistory)}, {"declined", levels(mixDeclined)}, {"games", games}}},
-            {"screenshots", QJsonObject{{"hotkey", screenshotHotkey}, {"sound", screenshotSound}, {"soundId", screenshotSoundId}, {"soundVolume", screenshotSoundVolume}}}, {"recording", QJsonObject{{"hotkey", recordHotkey}, {"sound", recordSound}, {"soundId", recordSoundId}, {"soundVolume", recordSoundVolume}}},
-            {"theme", QJsonObject{{"background", theme.background}, {"accent", theme.accent}, {"text", theme.text}, {"windowGradient", theme.windowGradient}, {"windowEnd", theme.windowEnd}, {"accentGradient", theme.accentGradient}, {"accentEnd", theme.accentEnd}, {"angle", theme.angle}}},{"schemaVersion", 1}, {"audioRoutingVersion", 2}, {"libraryPath", libraryPath}, {"activeProfileId", activeProfileId}, {"profiles", profileArray}, {"clipSavedSound", clipSavedSound}, {"clipSavedSoundId", clipSavedSoundId}, {"clipSavedSoundVolume", clipSavedSoundVolume}, {"clipSavedNotification", clipSavedNotification}, {"playbackVolume", playbackVolume}, {"checkUpdates", checkUpdates}, {"closeToTray", closeToTray}, {"trayNoticeShown", trayNoticeShown}, {"startMenuShortcut", startMenuShortcut}, {"startup", QJsonObject{{"atLogin", launchAtLogin}, {"visible", launchVisible}, {"autoReplay", autoReplay}, {"games", QJsonArray::fromStringList(replayGames)}}}, {"discord", QJsonObject{{"limitBytes", discordLimitBytes}, {"codec", discordCodec}, {"autoResize", discordAutoResize}}}, {"compress", QJsonObject{{"level", compressLevel}, {"processor", compressProcessor}}}};
+    QJsonObject written{{"mix", QJsonObject{{"levels", levels(defaultMix)}, {"history", historyOf(mixHistory)}, {"declined", levels(mixDeclined)}, {"games", games}}},
+            {"screenshots", QJsonObject{{"copyToClipboard", screenshotToClipboard}, {"hotkey", screenshotHotkey}, {"regionHotkey", regionHotkey}, {"sound", screenshotSound}, {"soundId", screenshotSoundId}, {"soundVolume", screenshotSoundVolume}}}, {"recording", QJsonObject{{"hotkey", recordHotkey}, {"sound", recordSound}, {"soundId", recordSoundId}, {"soundVolume", recordSoundVolume}}},
+            {"theme", QJsonObject{{"background", theme.background}, {"accent", theme.accent}, {"text", theme.text}, {"windowGradient", theme.windowGradient}, {"windowEnd", theme.windowEnd}, {"accentGradient", theme.accentGradient}, {"accentEnd", theme.accentEnd}, {"angle", theme.angle}}},{"schemaVersion", 1}, {"audioRoutingVersion", 2}, {"libraryPath", libraryPath}, {"activeProfileId", activeProfileId}, {"profiles", profileArray}, {"clipSavedSound", clipSavedSound}, {"clipSavedSoundId", clipSavedSoundId}, {"clipSavedSoundVolume", clipSavedSoundVolume}, {"clipSavedNotification", clipSavedNotification}, {"playbackVolume", playbackVolume}, {"editorLighten", editorLighten}, {"checkUpdates", checkUpdates}, {"closeToTray", closeToTray}, {"trayNoticeShown", trayNoticeShown}, {"startMenuShortcut", startMenuShortcut}, {"startup", QJsonObject{{"atLogin", launchAtLogin}, {"visible", launchVisible}, {"autoReplay", autoReplay}, {"games", QJsonArray::fromStringList(replayGames)}}}, {"discord", QJsonObject{{"limitBytes", discordLimitBytes}, {"codec", discordCodec}, {"autoResize", discordAutoResize}}}, {"compress", QJsonObject{{"level", compressLevel}, {"processor", compressProcessor}}}};
+    // The shortcut of the bookmarks, and the way the libraries are shown.
+    // Pre-0.8.5 profiles may still carry an obsolete manual game. Only
+    // restore an explicit choice made with the new Studio controls.
+    written.insert("gameFilingVersion", 2);
+    if (checkUpdates && installUpdatesOnExit) written.insert("installUpdatesOnExit",true);
+    written.insert("screenshotButtons", screenshotButtons);
+    written.insert("motion", motion);
+    if (theme.base>=0 && theme.base<=2) {
+        auto palette=written["theme"].toObject();
+        palette.insert("base",theme.base);
+        written.insert("theme",palette);
+    }
+    written.insert("savedThemes", QJsonArray::fromStringList(savedThemes.mid(0, 4)));
+    written.insert("stopSound", stopSound);
+    written.insert("permanentDelete",permanentDelete);
+    written.insert("language",language);
+    written.insert("removeAfterExport",removeAfterExport);
+    written.insert("shortcutOrder",QJsonArray::fromStringList(shortcutOrder));
+    written.insert("gameOrder",QJsonArray::fromStringList(gameOrder));
+    written.insert("soundDefaultsVersion",1);
+    written.insert("stopSoundId", stopSoundId);
+    written.insert("stopSoundVolume", stopSoundVolume);
+    written.insert("replayButtons", replayButtons);
+    if (!padBindings.isEmpty()) {
+        QJsonObject pads;
+        for (auto it=padBindings.cbegin();it!=padBindings.cend();++it)
+            pads.insert(it.key(),QJsonObject{{"replay",it->replay},{"screenshot",it->screenshot}});
+        written.insert("padBindings",pads);
+        if (padBindings.contains(preferredPad)) written.insert("preferredPad",preferredPad);
+    }
+    written.insert("studioNotification", studioNotification);
+    written.insert("bookmarks", QJsonObject{{"hotkey", bookmarkHotkey}});
+    written.insert("libraryViews", QJsonObject{{"clips", clipsView}, {"screenshots", screenshotsView}});
+    return written;
 }
 bool AppConfig::fromJson(const QJsonObject& object, AppConfig& result, QString& error) {
-    if (object.value("schemaVersion").toInt(-1) != 1) { error = QStringLiteral("Version du fichier de configuration non prise en charge."); return false; }
+    if (object.value("schemaVersion").toInt(-1) != 1) { error = trText("Version du fichier de configuration non prise en charge."); return false; }
     AppConfig candidate;
     candidate.libraryPath = object.value("libraryPath").toString();
     candidate.activeProfileId = object.value("activeProfileId").toString();
     candidate.clipSavedSound = object.value("clipSavedSound").toBool(true); candidate.clipSavedNotification = object.value("clipSavedNotification").toBool(true);
     candidate.clipSavedSoundId = object.value("clipSavedSoundId").toString(QStringLiteral("duo")).left(32); candidate.clipSavedSoundVolume = std::clamp(object.value("clipSavedSoundVolume").toInt(50), 0, 100);
+    candidate.editorLighten = object.value("editorLighten").toBool(false);
     candidate.playbackVolume = std::clamp(object.value("playbackVolume").toInt(100), 0, 100); candidate.checkUpdates = object.value("checkUpdates").toBool(true);
+    candidate.installUpdatesOnExit=candidate.checkUpdates && object.value("installUpdatesOnExit").toBool(false);
     candidate.closeToTray = object.value("closeToTray").toBool(true); candidate.trayNoticeShown = object.value("trayNoticeShown").toBool(false); candidate.startMenuShortcut = object.value("startMenuShortcut").toBool(false);
     const auto startup = object.value("startup").toObject(); candidate.launchAtLogin = startup.value("atLogin").toBool(false); candidate.launchVisible = startup.value("visible").toBool(false); candidate.autoReplay = startup.value("autoReplay").toString("off");
     for (const auto& game : startup.value("games").toArray()) if (const auto path = QDir::fromNativeSeparators(game.toString().trimmed()); !path.isEmpty() && !candidate.replayGames.contains(path, Qt::CaseInsensitive)) candidate.replayGames.append(path);
@@ -203,14 +313,15 @@ bool AppConfig::fromJson(const QJsonObject& object, AppConfig& result, QString& 
     const auto screenshots = object.value("screenshots").toObject();
     candidate.screenshotHotkey = screenshots.value("hotkey").toString(QStringLiteral("Ctrl+Alt+F11")); candidate.screenshotSound = screenshots.value("sound").toBool(true);
     candidate.screenshotSoundId = screenshots.value("soundId").toString(QStringLiteral("shutter")).left(32); candidate.screenshotSoundVolume = std::clamp(screenshots.value("soundVolume").toInt(50), 0, 100);
-    if (candidate.discordLimitBytes < 100000 || candidate.discordLimitBytes > 10000000000LL || !QStringList{"h264", "hevc", "av1"}.contains(candidate.discordCodec)) { error = QStringLiteral("Réglages de partage Discord invalides."); return false; }
+    if (candidate.discordLimitBytes < 100000 || candidate.discordLimitBytes > 10000000000LL || !QStringList{"h264", "hevc", "av1"}.contains(candidate.discordCodec)) { error = trText("Réglages de partage Discord invalides."); return false; }
     for (const auto& value : object.value("profiles").toArray()) {
         const auto obj = value.toObject();
         RecordingProfile p;
         p.id = obj.value("id").toString(); p.name = obj.value("name").toString();
-        // Since 0.8.5 the game captured is always recognised, and the profile names the clips otherwise: the name
-        // written by hand and the switch that turned the recognition off are gone, and forgotten.
-        p.gameName.clear(); p.detectGame = true;
+        if (object.value("gameFilingVersion").toInt() == 2) {
+            p.detectGame = obj.value("detectGame").toBool(true);
+            p.gameName = obj.value("gameName").toString().trimmed().left(80);
+        }
         const auto v = obj.value("video").toObject();
         p.video.targetId = v.value("targetId").toString(); p.video.targetLabel = v.value("targetLabel").toString();
         p.video.width = v.value("width").toInt(1920); p.video.height = v.value("height").toInt(1080);
@@ -247,11 +358,13 @@ bool AppConfig::fromJson(const QJsonObject& object, AppConfig& result, QString& 
             else if (kind == "application") a.kind = SourceKind::Application;
             else if (kind == "output") a.kind = SourceKind::Output;
             else if (kind == "applicationMix") a.kind = SourceKind::ApplicationMix;
-            else { error = QStringLiteral("Type de source audio inconnu."); return false; }
+            else { error = trText("Type de source audio inconnu."); return false; }
             a.targetId = s.value("targetId").toString(); a.targetLabel = s.value("targetLabel").toString(); a.trackId = s.value("trackId").toString();
             a.enabled = s.value("enabled").toBool(true);
             for (const auto& excluded : s.value("excludedApplications").toArray()) a.excludedApplications.append(excluded.toString());
             a.excludeSeparateApplications = s.value("excludeSeparateApplications").toBool(true);
+            if (a.kind==SourceKind::Application && s.value("excludeFromMix").isBool())
+                a.excludeFromMix=s.value("excludeFromMix").toBool();
             if (object.value("audioRoutingVersion").toInt(1) < 2 && a.kind == SourceKind::Application && a.name == QStringLiteral("Jeu")) {
                 a.kind = SourceKind::ApplicationMix; a.targetId = "@applications";
                 a.targetLabel = QStringLiteral("Toutes les applications sauf exclusions"); a.enabled = true;
@@ -270,6 +383,8 @@ bool AppConfig::fromJson(const QJsonObject& object, AppConfig& result, QString& 
     candidate.theme.windowGradient = theme.value("windowGradient").toBool(false) && !candidate.theme.windowEnd.isEmpty();
     candidate.theme.accentGradient = theme.value("accentGradient").toBool(false) && !candidate.theme.accentEnd.isEmpty();
     candidate.theme.angle = ((theme.value("angle").toInt(135) % 360) + 360) % 360;
+    const auto base=theme.value("base").toInt(-1);
+    if (base>=0 && base<=2) candidate.theme.base=base;
     // The same for the recording, which came later still: it takes the first of its keys that is free.
     const auto recording = object.value("recording").toObject();
     candidate.recordHotkey = recording.value("hotkey").toString(QStringLiteral("Ctrl+Alt+F9"));
@@ -281,16 +396,70 @@ bool AppConfig::fromJson(const QJsonObject& object, AppConfig& result, QString& 
         for (const auto& p : candidate.profiles) taken |= key.compare(p.replay.hotkey, Qt::CaseInsensitive) == 0;
         if (!taken) { candidate.recordHotkey = key; break; }
     }
+    // The bookmarks came last: their shortcut takes the first of its keys that is free.
+    const auto views = object.value("libraryViews").toObject(); const auto viewOf = [&views](const char* name) { return views.value(QLatin1String(name)).toString() == QLatin1String("list") ? QStringLiteral("list") : QStringLiteral("grid"); };
+    candidate.clipsView = viewOf("clips"); candidate.screenshotsView = viewOf("screenshots");
+    const auto bookmarks = object.value("bookmarks").toObject(); candidate.bookmarkHotkey = bookmarks.value("hotkey").toString(QStringLiteral("Ctrl+Alt+F8"));
+    if (!bookmarks.contains("hotkey")) for (const auto& key : {QStringLiteral("Ctrl+Alt+F8"), QStringLiteral("Ctrl+Alt+F7"), QStringLiteral("Ctrl+Alt+F6"), QString()}) {
+        bool taken = !key.isEmpty() && (key.compare(candidate.screenshotHotkey, Qt::CaseInsensitive) == 0 || key.compare(candidate.recordHotkey, Qt::CaseInsensitive) == 0);
+        for (const auto& p : candidate.profiles) taken |= !key.isEmpty() && key.compare(p.replay.hotkey, Qt::CaseInsensitive) == 0;
+        if (!taken) { candidate.bookmarkHotkey = key; break; }
+    }
+    candidate.screenshotToClipboard = screenshots.value("copyToClipboard").toBool(true);
+    candidate.permanentDelete = object.value("permanentDelete").toBool(false);
+    candidate.language=object.value("language").toString()=="en" ? "en" : "fr";
+    candidate.removeAfterExport=object.value("removeAfterExport").toBool(false);
+    const auto order=[&](const char* key) {
+        QStringList result;
+        for (const auto& item:object.value(key).toArray())
+            if (const auto name=item.toString(); !name.isEmpty() && name.size()<=256) result.append(name);
+        result.removeDuplicates();
+        return result;
+    };
+    candidate.shortcutOrder=order("shortcutOrder");
+    candidate.gameOrder=order("gameOrder");
+    candidate.regionHotkey = screenshots.value("regionHotkey").toString(QStringLiteral("Print"));
+    if (!screenshots.contains("regionHotkey") && regionConflict(candidate)) candidate.regionHotkey.clear();
+    candidate.screenshotButtons = object.value("screenshotButtons").toInt();
+    candidate.motion = std::clamp(object.value("motion").toInt(), 0, 3);
+    for (const auto& code : object.value("savedThemes").toArray()) {
+        if (candidate.savedThemes.size() == 4) break;
+        candidate.savedThemes << code.toString().left(160);
+    }
+    candidate.stopSound = object.value("stopSound").toBool(candidate.recordSound);
+    candidate.stopSoundId = object.value("stopSoundId").toString("Fin");
+    candidate.stopSoundVolume = std::clamp(object.value("stopSoundVolume").toInt(candidate.recordSoundVolume), 0, 100);
+    // Apply the V1 set once, even to a customized pre-V1 profile. Keep
+    // mute switches and levels. Subsequent choices (including classics)
+    // round-trip unchanged as soon as the settings are saved.
+    if (object.value("soundDefaultsVersion").toInt()<1) {
+        const AppConfig defaults;
+        candidate.clipSavedSoundId=defaults.clipSavedSoundId;
+        candidate.screenshotSoundId=defaults.screenshotSoundId;
+        candidate.recordSoundId=defaults.recordSoundId;
+        candidate.stopSoundId=defaults.stopSoundId;
+    }
+    candidate.replayButtons = object.value("replayButtons").toInt();
+    const auto pads=object.value("padBindings").toObject();
+    for (auto it=pads.begin();it!=pads.end();++it) {
+        const auto buttons=it.value().toObject();
+        candidate.padBindings.insert(it.key(),{buttons.value("replay").toInt(-1),buttons.value("screenshot").toInt(-1)});
+    }
+    const auto preferred=object.value("preferredPad").toString();
+    if (candidate.padBindings.contains(preferred)) candidate.preferredPad=preferred;
+    candidate.studioNotification = object.value("studioNotification").toBool(true);
     const auto errors = candidate.validationErrors();
     if (!errors.isEmpty()) { error = errors.join('\n'); return false; }
     result = candidate; error.clear(); return true;
 }
 QStringList applicationExclusions(const AudioSource& source, const RecordingProfile& profile) {
     QStringList result = source.excludedApplications;
-    if (source.excludeSeparateApplications) for (const auto& other : profile.sources)
-        if (other.enabled && other.kind == SourceKind::Application && other.id != source.id && !other.targetId.isEmpty()) result.append(other.targetId);
+    for (const auto& other : profile.sources) {
+        if (other.enabled && other.kind==SourceKind::Application && other.id!=source.id &&
+            !other.targetId.isEmpty() && other.excludeFromMix.value_or(source.excludeSeparateApplications))
+            result.append(other.targetId);
+    }
     for (auto& path : result) path = QDir::fromNativeSeparators(path).toCaseFolded();
     result.removeDuplicates(); result.removeAll(QString()); return result;
 }
 }
-

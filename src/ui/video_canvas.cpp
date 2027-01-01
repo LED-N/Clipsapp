@@ -52,7 +52,7 @@ void VideoCanvas::setDirect(bool direct) {
     direct = direct && m_surface; if (direct == m_direct) return;
     m_direct = direct;
     if (direct) placeSurface(); else m_surface->clear();
-    m_surface->setVisible(direct); if (direct && m_overlay) m_overlay->raise();
+    m_surface->setVisible(direct); if (direct && m_overlay) VideoSurface::raiseAbove(m_overlay);
     refresh();
 }
 // The card is told which part of the image this view shows, and where.

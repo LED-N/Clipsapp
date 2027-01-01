@@ -1,8 +1,13 @@
 #include <QtTest>
 #include <QTemporaryDir>
+#include <QScopeGuard>
 #include <QtConcurrent/QtConcurrentRun>
 #include "capture/replay_engine.h"
+#include "capture/history.h"
+#include "platform/perf_meter.h"
 #include "platform/windows_audio.h"
+#include "platform/replay_disk.h"
+#include "platform/windows_duplication.h"
 #include <algorithm>
 #include <stdexcept>
 #include <thread>
@@ -75,6 +80,240 @@ Inspection inspect(const QString& path) {
 class MediaTests final : public QObject {
     Q_OBJECT
 private slots:
+    void onlyDefersCompressionWhenTheSameEncoderIsBusy() {
+        auto load = [](int ours, int other) {
+            return QJsonObject{{"videoEncodePct",QJsonArray{QJsonObject{{"total",ours+other},{"perf",ours}}}}};
+        };
+        QVERIFY(!History::sharedEncoderBusy(load(0,100),false));
+        QVERIFY(!History::sharedEncoderBusy(load(96,0),false));
+        QVERIFY(History::sharedEncoderBusy(load(60,35),false));
+        QVERIFY(!History::sharedEncoderBusy(load(55,32),false));
+        QVERIFY(History::sharedEncoderBusy(load(55,32),true));
+        QVERIFY(!History::sharedEncoderBusy(load(52,30),true));
+        QVERIFY(!History::sharedEncoderBusy({},true));
+    }
+    void attributesEncodingToClipsappDiscordAndOtherProcesses() {
+        EncoderShare share;
+        share.add(58.5,true,{});
+        share.add(15,false,"Discord.exe"); share.add(10,false,"C:/Apps/DiscordPTB.EXE");
+        share.add(4,false,"DiscordAudioHelper.exe"); share.add(1.5,false,{});
+        auto row = share.json();
+        QCOMPARE(row.value("perf").toDouble(),58.5);
+        QCOMPARE(row.value("discord").toDouble(),25.);
+        QCOMPARE(row.value("other").toDouble(),4.);
+        QCOMPARE(row.value("unknown").toDouble(),1.5);
+        QCOMPARE(row.value("total").toDouble(),89.);
+    }
+    void historySurvivesRestartAndRotatesOnlyItsOwnFiles() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto day = QDateTime::currentDateTimeUtc().date();
+        auto fileFor = [&](int age) { return dir.filePath("perf-" + day.addDays(-age).toString(Qt::ISODate) + "-b.jsonl"); };
+        for (auto path : {fileFor(7),fileFor(6),dir.filePath("notes.jsonl")}) {
+            QFile old(path); QVERIFY(old.open(QIODevice::WriteOnly)); old.write("{\"previous\":true}\n");
+        }
+        {
+            History history(dir.path());
+            auto profile = AppConfig::defaults().profiles.first();
+            profile.name = "private name"; profile.video.fps = 144;
+            history.begin(profile,true,CaptureWindow::Visible);
+            CapturePace pace;
+            for (int i=0; i<10; ++i) {
+                pace.add(144,20,100,300,40,0,false);
+                pace.observeWindow(CaptureWindow::Visible,144,20,200,0,false);
+                pace.observeInput(i ? 1 : 3, 2500);
+            }
+            history.sample({},pace,true);
+            CapturePace tray;
+            tray.add(144,0,0,9000,0,0,true);
+            tray.queued = 1; tray.queueDrops = 1; tray.lost = 1; tray.queueUs = 8120; tray.queueLate = 1;
+            tray.observeWindow(CaptureWindow::Tray,144,0,9000,1,true);
+            tray.observeInput(0,-1);
+            tray.retries = 1; tray.retryUs = 452; tray.retryLost = 1;
+            pace.merge(tray);
+            FrameIncident incident{2,1700000000000,1,1,100,10,40,12000,500,40};
+            incident.precedingSendUs = 41600;
+            incident.include({2,1700000000030,2,2,100,10,16000,20,500,40});
+            QCOMPARE(incident.lost,3);
+            QCOMPARE(incident.precedingSendUs,41600);
+            QCOMPARE(incident.send,qint64(16000));
+            incident.window = CaptureWindow::Tray;
+            history.event("foreground_change");
+            history.sample({},pace,true,true,false,{incident});
+        }
+        QVERIFY(!QFileInfo::exists(fileFor(7)));
+        QVERIFY(QFileInfo::exists(fileFor(6)));
+        QVERIFY(QFileInfo::exists(dir.filePath("notes.jsonl")));
+        History next(dir.path());
+        QSignalSpy spy(&next,&History::exported);
+        next.exportTo(dir.path());
+        QTRY_COMPARE_WITH_TIMEOUT(spy.size(),1,5000);
+        QVERIFY(spy.first().at(1).toString().isEmpty());
+        QFile saved(spy.first().at(0).toString()); QVERIFY(saved.open(QIODevice::ReadOnly));
+        auto bytes = saved.readAll();
+        QVERIFY(!bytes.contains("private name"));
+        QCOMPARE(bytes.count("app_start"),2);
+        QCOMPARE(bytes.count("app_stop"),1);
+        QCOMPARE(bytes.count("foreground_change"),1);
+        QVERIFY(bytes.contains("\"sendUs\":16000"));
+        QVERIFY(bytes.contains("\"lostByDominantStage\""));
+        QVERIFY(bytes.contains("\"freshFps\""));
+        QCOMPARE(bytes.count("previous"),1);
+        bool stopped = false;
+        for (const auto& line : bytes.split('\n')) {
+            if (line.isEmpty()) continue;
+            auto entry = QJsonDocument::fromJson(line).object();
+            QVERIFY(!entry.isEmpty());
+            if (entry["event"] != "capture_stop") continue;
+            stopped = true;
+            QCOMPARE(entry["period"].toObject()["frames"].toInt(),1);
+            QCOMPARE(entry["period"].toObject()["p99Us"].toInt(),9000);
+            QCOMPARE(entry["total"].toObject()["frames"].toInt(),11);
+            QCOMPARE(entry["total"].toObject()["lost"].toInt(),1);
+            QCOMPARE(entry["total"].toObject()["repeated"].toInt(),1);
+            const auto period = entry["period"].toObject(), total = entry["total"].toObject();
+            QCOMPARE(total["windowsDelivered"].toInt(),12);
+            QCOMPARE(total["batchReads"].toInt(),1);
+            QCOMPARE(total["superseded"].toInt(),2);
+            QCOMPARE(total["meanFrameAgeUs"].toInt(),2500);
+            QVERIFY(!period.contains("meanFrameAgeUs"));
+            QCOMPARE(period["emptyReads"].toInt(),1);
+            QCOMPARE(period["batchReads"].toInt(),0);
+            QCOMPARE(period["queueMeanUs"].toInt(),8120);
+            QCOMPARE(period["queueLate"].toInt(),1);
+            QCOMPARE(period["lostByDominantStage"].toObject()["queue"].toInt(),1);
+            QCOMPARE(total["queueDrops"].toInt(),1);
+            QCOMPARE(total["sourceMisses"].toInt(),0);
+            QCOMPARE(period["retries"].toInt(),1);
+            QCOMPARE(period["retryLost"].toInt(),1);
+            QCOMPARE(total["meanRetryUs"].toInt(),452);
+            QCOMPARE(total["byWindow"].toObject()["visible"].toObject()["frames"].toInt(),10);
+            const auto modes = period["byWindow"].toObject();
+            QCOMPARE(modes.size(),1);
+            QCOMPARE(modes["tray"].toObject()["lost"].toInt(),1);
+            QCOMPARE(modes["tray"].toObject()["slowSends"].toInt(),1);
+            QCOMPARE(entry["incidents"].toArray().first().toObject()["window"].toString(), QString("tray"));
+            QCOMPARE(entry["incidents"].toArray().first().toObject()["precedingSendUs"].toInt(),41600);
+        }
+        QVERIFY(stopped);
+    }
+    void samplesRealWindowsCountersWithoutCapturing() {
+        PerfMeter meter;
+        QTest::qWait(1100);
+        const auto data = meter.sample();
+        qInfo().noquote() << QJsonDocument(data).toJson(QJsonDocument::Compact);
+        QVERIFY(data["intervalMs"].toInt() >= 900);
+        QVERIFY(data["perfWorkingSetBytes"].toDouble() > 0);
+        QVERIFY(data["perfPrivateBytes"].toDouble() > 0);
+        QVERIFY(data["perfCpuPct"].isDouble());
+        QVERIFY(data["perfWrittenBytes"].isDouble());
+        QVERIFY(data["gpuCounters"].isBool());
+    }
+    void capturesAndExportsOneFullIntervalInTheBackground() {
+        QTemporaryDir directory;
+        auto profile = AppConfig::defaults().profiles.first();
+        profile.video.width = 320; profile.video.height = 192; profile.video.fps = 30;
+        profile.video.targetId = "synthetic"; profile.detectGame = false;
+        profile.replay.durationSeconds = 2;
+        ReplayEngine engine(nullptr,createSyntheticCaptureBackend);
+        engine.enableHistory(directory.filePath("performance"));
+        QSignalSpy ticks(engine.history(), &History::tick);
+        QSignalSpy exported(engine.history(), &History::exported);
+        QSignalSpy saved(&engine, &ReplayEngine::saved);
+        QString error;
+        QVERIFY2(engine.start(profile,directory.path(),error),qPrintable(error));
+        QTRY_VERIFY_WITH_TIMEOUT(!ticks.isEmpty(),13000);
+        engine.setWindowMode(CaptureWindow::Tray);
+        engine.setWindowMode(CaptureWindow::Tray);
+        QTest::qWait(250);
+        QVERIFY2(engine.save(error),qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(saved.size(),1,3000);
+        engine.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(engine.state(),ReplayEngine::State::Idle,4000);
+        engine.history()->exportTo(directory.path());
+        QTRY_COMPARE_WITH_TIMEOUT(exported.size(),1,4000);
+        QFile report(exported.first().first().toString());
+        QVERIFY(report.open(QIODevice::ReadOnly));
+        QSet<QString> events;
+        for (auto line : report.readAll().split('\n')) {
+            if (line.isEmpty()) continue;
+            auto row = QJsonDocument::fromJson(line).object();
+            auto kind = row.value("event").toString();
+            events.insert(kind);
+            if (kind == "app_start") continue;
+            QCOMPARE(row["session"].toInt(),1);
+            if (kind == "sample") {
+                QVERIFY(row["load"].toObject()["intervalMs"].toInt() > 8000);
+                QVERIFY(row["period"].toObject()["frames"].toInt() > 0);
+                QVERIFY(row["bufferBytes"].toDouble() > 0);
+                QVERIFY(row["period"].toObject().contains("receiveUs"));
+                QVERIFY(row["period"].toObject().contains("windowsDelivered"));
+            }
+            if (kind == "replay_mp4") QVERIFY(row["opened"].toBool());
+            if (kind == "window_change") QCOMPARE(row["window"].toString(), QString("tray"));
+            if (kind == "capture_stop")
+                QVERIFY(row["total"].toObject()["byWindow"].toObject()["tray"].toObject()["frames"].toInt() > 0);
+        }
+        for (auto kind : {"app_start","capture_start","capture_ready","sample","window_change","replay_mp4","capture_stop"})
+            QVERIFY2(events.contains(kind),kind);
+    }
+    void replayQueueRefusesOversizePacketsWithoutBlocking() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        ReplayDisk disk(directory.path(), 8);
+        EncodedPacket item;
+        QVERIFY_EXCEPTION_THROWN(disk.store(item, QByteArray(9, 'a')), std::runtime_error);
+        QVERIFY(!item.file);
+        EncodedPacket next;
+        disk.store(next, QByteArray("next")); QCOMPARE(next.payload(), QByteArray("next"));
+    }
+    void recordingSurvivesAReplayWriteFailure() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        auto profile = AppConfig::defaults().profiles.first();
+        profile.video.width = 320; profile.video.height = 192; profile.video.fps = 60; profile.video.bitrateMbps = 5;
+        profile.replay.storage = "disk";
+        profile.replay.diskFolder = directory.filePath("buffer");
+        profile.replay.diskLimitMiB = 1024;
+        auto backend = createSyntheticCaptureBackend(profile);
+        backend->setBuffering(false);
+        std::atomic_bool stop{false};
+        const auto path = directory.filePath("survives.mp4");
+        auto future = QtConcurrent::run([&] {
+            return backend->run(stop, [&](QString) {
+                const auto error = backend->startRecording(path);
+                if (!error.isEmpty()) throw std::runtime_error(error.toStdString());
+            });
+        });
+        auto cleanup = qScopeGuard([&] { stop = true; future.waitForFinished(); });
+        QTRY_VERIFY_WITH_TIMEOUT(backend->stats().recordingSeconds > 0.1, 5000);
+        { QFile block(profile.replay.diskFolder); QVERIFY(block.open(QIODevice::NewOnly | QIODevice::WriteOnly)); }
+        backend->setBuffering(true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend->stats().bufferError.isEmpty(), 3000);
+        QVERIFY(backend->stats().recording);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->stats().recordingSeconds > 1, 4000);
+        stop = true; future.waitForFinished();
+        QVERIFY2(future.result().isEmpty(), qPrintable(future.result()));
+        const auto recording = backend->takeRecording();
+        QVERIFY(recording.kept);
+        QVERIFY(recording.frames > 0);
+        {
+            History history(directory.path());
+            history.file("recording_mp4",path,recording.seconds,recording.frames);
+        }
+        QFile report(directory.filePath(QDir(directory.path()).entryList({"perf-*.jsonl"}).value(0)));
+        QVERIFY(report.open(QIODevice::ReadOnly));
+        const auto summary = report.readAll();
+        QVERIFY(summary.contains("\"opened\":true"));
+        QVERIFY(summary.contains("writerFps"));
+        const auto saved = inspect(path);
+        QVERIFY(saved.error.isEmpty()); QVERIFY(saved.duration >= 1);
+        QVERIFY(qAbs(saved.duration - saved.audioFrames[1] / 48000.0) < 0.055);
+    }
+    void cutsAWindowOutOfTheScreenItIsOn() {
+        const QRect screen(1920, 0, 2560, 1440);
+        QCOMPARE(windowOnScreen(QRect(2000, 100, 800, 600), screen), QRect(80, 100, 800, 600));
+        QCOMPARE(windowOnScreen(QRect(1800, -20, 400, 300), screen), QRect(0, 0, 280, 280));
+        QVERIFY(windowOnScreen(QRect(0, 0, 800, 600), screen).isEmpty());
+    }
     void savesDecodableVideoAndThreeNamedAudioTracksWithoutStopping() {
         auto profile = AppConfig::defaults().profiles.first(); profile.video.width = 320; profile.video.height = 192; profile.video.fps = 30; profile.video.bitrateMbps = 5; profile.replay.durationSeconds = 2;
         for (auto& source : profile.sources) source.enabled = true;
@@ -89,6 +328,7 @@ private slots:
         QVERIFY(inspected.videoFrames >= 50); QVERIFY(inspected.duration >= 2.0 && inspected.duration <= 4.2);
         for (int stream = 1; stream < 4; ++stream) {
             QVERIFY(inspected.audioFrames[stream] > 48000); QVERIFY(inspected.peak[stream] > 0.05);
+            QVERIFY(qAbs(inspected.audioFrames[stream] / 48000.0 - inspected.duration) < 0.075);
             const double frequency = inspected.crossings[stream] * 48000.0 / inspected.audioFrames[stream]; QVERIFY(qAbs(frequency - (220 + stream * 110)) < 10);
         }
         QTRY_VERIFY_WITH_TIMEOUT(capture.backend->stats().videoFrames > before + 10, 2000);
@@ -132,6 +372,10 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(capture.backend->stats().videoFrames >= 90 || capture.future.isFinished(), 10000);
         QVERIFY2(!capture.future.isFinished(), qPrintable(capture.future.isFinished() ? capture.future.result() : QString()));
         const auto path = directory.filePath(QStringLiteral("Jeu-Enregistrement été.mp4"));
+        const auto existing = directory.filePath("existing.mp4");
+        { QFile witness(existing); QVERIFY(witness.open(QIODevice::NewOnly | QIODevice::WriteOnly)); witness.write("do not remove"); }
+        QVERIFY(!capture.backend->startRecording(existing).isEmpty());
+        { QFile witness(existing); QVERIFY(witness.open(QIODevice::ReadOnly)); QCOMPARE(witness.readAll(), QByteArray("do not remove")); }
         const auto started = capture.backend->startRecording(path); QVERIFY2(started.isEmpty(), qPrintable(started));
         QVERIFY(!capture.backend->startRecording(directory.filePath("second.mp4")).isEmpty()); QVERIFY(!QFile::exists(directory.filePath("second.mp4")));
         QTRY_VERIFY_WITH_TIMEOUT(capture.backend->stats().recordingSeconds >= 3.5, 10000); QVERIFY(capture.backend->stats().recording); QVERIFY(capture.backend->stats().recordingBytes > 0);
@@ -149,7 +393,7 @@ private slots:
         const auto inspected = inspect(path); QVERIFY2(inspected.error.isEmpty(), qPrintable(inspected.error));
         QCOMPARE(inspected.titles, QStringList({QStringLiteral("Vidéo"), "Micro", "Jeu", "Discord"}));
         QVERIFY2(inspected.duration >= 5 && inspected.duration <= 9, qPrintable(QString::number(inspected.duration))); QVERIFY(inspected.videoFrames >= 5 * 30 - 5);
-        for (int stream = 1; stream < 4; ++stream) QVERIFY(qAbs(inspected.audioFrames[stream] / 48000.0 - inspected.duration) < 0.5);
+        for (int stream = 1; stream < 4; ++stream) QVERIFY(qAbs(inspected.audioFrames[stream] / 48000.0 - inspected.duration) < 0.075);
         // A recording stopped by the end of the capture is completed before the capture ends.
         const auto second = directory.filePath("ended-with-capture.mp4"); QVERIFY(capture.backend->startRecording(second).isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(capture.backend->stats().recordingSeconds >= 2, 10000);
@@ -196,11 +440,24 @@ private slots:
         Run capture(profile); QTemporaryDir directory;
         QTRY_VERIFY_WITH_TIMEOUT(capture.backend->stats().videoFrames >= 3 * 144 || capture.future.isFinished(), 10000);
         QVERIFY2(!capture.future.isFinished(), qPrintable(capture.future.isFinished() ? capture.future.result() : QString()));
+        const auto stats = capture.backend->stats();
+        QVERIFY(stats.effectiveFps > 0 && stats.effectiveFps <= 144);
         const auto saved = capture.backend->save(directory.filePath("fast.mp4")); QVERIFY2(saved.error.isEmpty(), qPrintable(saved.error));
+        {
+            History history(directory.path());
+            history.file("replay_mp4",saved.path,saved.seconds);
+        }
+        QFile report(directory.filePath(QDir(directory.path()).entryList({"perf-*.jsonl"}).value(0)));
+        QVERIFY(report.open(QIODevice::ReadOnly));
+        const auto summary = report.readAll();
+        QVERIFY(summary.contains("headerFrames"));
+        QVERIFY(summary.contains("\"fps\":"));
+        QVERIFY(summary.contains("\"type\":\"audio\""));
+        QVERIFY(!summary.contains("fast.mp4"));
         const auto inspected = inspect(saved.path); QVERIFY2(inspected.error.isEmpty(), qPrintable(inspected.error));
         // Whatever the encoder had time for, the clip lasts what was recorded: an image given up is not time slowed down.
         QVERIFY(inspected.duration >= 2.0 && inspected.duration <= 4.2); QVERIFY(inspected.videoFrames >= 144); QVERIFY(inspected.videoFrames <= int(inspected.duration * 144) + 2);
-        QVERIFY(qAbs(inspected.audioFrames[1] / 48000.0 - inspected.duration) < 0.4);
+        QVERIFY(qAbs(inspected.audioFrames[1] / 48000.0 - inspected.duration) < 0.075);
     }
     void groupsSourcesOnOneTrackAndOmitsDisabledSources() {
         auto profile = AppConfig::defaults().profiles.first(); profile.video.width = 320; profile.video.height = 192; profile.video.fps = 60; profile.video.bitrateMbps = 5;

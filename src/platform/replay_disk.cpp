@@ -1,6 +1,8 @@
 #include "replay_disk.h"
+#include "core/i18n.h"
 #include <QCoreApplication>
 #include <QDir>
+#include <QUuid>
 #include <windows.h>
 #include <condition_variable>
 #include <deque>
@@ -12,55 +14,60 @@ namespace clipsapp {
 namespace {
 // Files of 64 MiB: the oldest goes as soon as the replay no longer needs any of it.
 constexpr qint64 segmentBytes = 64LL * 1048576;
-// Past this much waiting to be written, the encoder waits for the disk.
-constexpr qint64 pendingLimit = 256LL * 1048576;
+
 QString systemMessage(DWORD code) {
     wchar_t* text = nullptr;
     FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, reinterpret_cast<LPWSTR>(&text), 0, nullptr);
-    const auto result = text ? QString::fromWCharArray(text).trimmed() : QStringLiteral("erreur Windows %1").arg(code); LocalFree(text); return result;
+    const auto result = text ? QString::fromWCharArray(text).trimmed() : trText("erreur Windows %1").arg(code); LocalFree(text); return result;
 }
 // What the writer and the readers share; it outlives the store while a clip is being saved.
 struct Shared { std::mutex mutex; std::condition_variable changed; QString error; };
 class Segment final : public PacketFile {
 public:
-    Segment(HANDLE handle, std::shared_ptr<Shared> shared) : m_handle(handle), m_shared(std::move(shared)) {}
+    Segment(QString path, std::shared_ptr<Shared> shared) : m_path(std::move(path)), m_shared(std::move(shared)) {}
     // Closing the file removes it.
-    ~Segment() override { CloseHandle(m_handle); }
+    ~Segment() override { if (m_handle != INVALID_HANDLE_VALUE) CloseHandle(m_handle); }
     QByteArray read(qint64 offset, int size) const override {
         {
             std::unique_lock lock(m_shared->mutex);
             m_shared->changed.wait(lock, [&] { return written >= offset + size || !m_shared->error.isEmpty(); });
-            if (written < offset + size) throw std::runtime_error(("Buffer sur disque illisible : " + m_shared->error).toStdString());
+            if (written < offset + size) throw std::runtime_error((trText("Buffer sur disque illisible : ") + m_shared->error).toStdString());
         }
         QByteArray data(size, Qt::Uninitialized); OVERLAPPED at{}; at.Offset = DWORD(offset); at.OffsetHigh = DWORD(offset >> 32); DWORD read = 0;
-        if (!ReadFile(m_handle, data.data(), DWORD(size), &read, &at) || read != DWORD(size)) throw std::runtime_error(("Lecture du buffer sur disque : " + systemMessage(GetLastError())).toStdString());
+        if (!ReadFile(m_handle, data.data(), DWORD(size), &read, &at) || read != DWORD(size)) throw std::runtime_error((trText("Lecture du buffer sur disque : ") + systemMessage(GetLastError())).toStdString());
         return data;
     }
-    bool write(qint64 offset, const QByteArray& data) const {
+    bool write(qint64 offset, const QByteArray& data) {
+        // Rotation happens on the writer. Publishing written under the mutex
+        // also publishes this handle to readers waiting for their first bytes.
+        if (m_handle == INVALID_HANDLE_VALUE) {
+            m_handle = CreateFileW(reinterpret_cast<LPCWSTR>(m_path.utf16()), GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (m_handle == INVALID_HANDLE_VALUE) return false;
+        }
         OVERLAPPED at{}; at.Offset = DWORD(offset); at.OffsetHigh = DWORD(offset >> 32); DWORD done = 0;
         return WriteFile(m_handle, data.constData(), DWORD(data.size()), &done, &at) && done == DWORD(data.size());
     }
     // Guarded by the shared mutex: how far the file is written.
     qint64 written = 0;
 private:
-    HANDLE m_handle;
+    QString m_path; HANDLE m_handle = INVALID_HANDLE_VALUE;
     std::shared_ptr<Shared> m_shared;
 };
-QString prefix() { return QStringLiteral("clipsapp-replay-%1-").arg(QCoreApplication::applicationPid()); }
+QString prefix() {
+    return QStringLiteral("clipsapp-replay-%1-%2-").arg(QCoreApplication::applicationPid()).arg(QUuid::createUuid().toString(QUuid::Id128));
+}
 }
 struct ReplayDisk::Impl {
     struct Job { std::shared_ptr<Segment> segment; qint64 offset = 0; QByteArray data; };
-    QString folder;
+    QString folder, filePrefix = prefix(); qint64 limit = 0;
     std::shared_ptr<Shared> shared = std::make_shared<Shared>();
     std::shared_ptr<Segment> current; qint64 used = 0; int sequence = 0;
     std::deque<Job> jobs; qint64 pending = 0; bool stop = false;
     std::thread writer;
     void open() {
-        const auto path = QDir::toNativeSeparators(QDir(folder).filePath(prefix() + QString::number(++sequence) + QStringLiteral(".tmp")));
-        // Temporary: Windows writes it out only when it needs the memory. Deleted on close, even when the process dies.
-        const HANDLE handle = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error(QStringLiteral("Impossible d'écrire le buffer dans « %1 » : %2").arg(QDir::toNativeSeparators(folder), systemMessage(GetLastError())).toStdString());
-        current = std::make_shared<Segment>(handle, shared); used = 0;
+        const auto path = QDir::toNativeSeparators(QDir(folder).filePath(filePrefix + QString::number(++sequence) + QStringLiteral(".tmp")));
+        current = std::make_shared<Segment>(path, shared); used = 0;
     }
     void run() {
         for (;;) {
@@ -90,9 +97,9 @@ struct ReplayDisk::Impl {
         }
     }
 };
-ReplayDisk::ReplayDisk(const QString& folder) : m_impl(std::make_unique<Impl>()) {
-    m_impl->folder = folder;
-    if (!QDir().mkpath(folder)) throw std::runtime_error(QStringLiteral("Impossible de créer le dossier du buffer « %1 ».").arg(QDir::toNativeSeparators(folder)).toStdString());
+ReplayDisk::ReplayDisk(const QString& folder, qint64 pendingLimit) : m_impl(std::make_unique<Impl>()) {
+    m_impl->folder = folder; m_impl->limit = pendingLimit;
+    if (!QDir().mkpath(folder)) throw std::runtime_error(trText("Impossible de créer le dossier du buffer « %1 ».").arg(QDir::toNativeSeparators(folder)).toStdString());
     sweep(folder); m_impl->open();
     m_impl->writer = std::thread([impl = m_impl.get()] { impl->run(); });
 }
@@ -102,11 +109,15 @@ ReplayDisk::~ReplayDisk() {
 }
 void ReplayDisk::store(EncodedPacket& packet, QByteArray data) {
     auto& impl = *m_impl;
-    if (impl.used > 0 && impl.used + data.size() > segmentBytes) impl.open();
-    packet.file = impl.current; packet.offset = impl.used; packet.size = int(data.size()); impl.used += data.size();
     std::unique_lock lock(impl.shared->mutex);
-    impl.shared->changed.wait(lock, [&] { return impl.pending < pendingLimit || !impl.shared->error.isEmpty(); });
-    impl.pending += data.size(); impl.jobs.push_back({impl.current, packet.offset, std::move(data)});
+    if (!impl.shared->error.isEmpty()) throw std::runtime_error(impl.shared->error.toStdString());
+    if (impl.pending + data.size() > impl.limit)
+        throw std::runtime_error(trText("Le disque du replay ne suit pas. Sa file d’écriture est pleine.").toStdString());
+    if (impl.used > 0 && impl.used + data.size() > segmentBytes) impl.open();
+    const auto size = data.size();
+    impl.jobs.push_back({impl.current, impl.used, std::move(data)});
+    packet.file = impl.current; packet.offset = impl.used; packet.size = int(size);
+    impl.used += size; impl.pending += size;
     lock.unlock(); impl.shared->changed.notify_all();
 }
 QString ReplayDisk::error() const { std::lock_guard lock(m_impl->shared->mutex); return m_impl->shared->error; }

@@ -47,6 +47,11 @@ private:
     void placeSelection();
     ThumbnailCache* m_cache; CompressBatch* m_batch; QList<ClipEntry> m_clips; qint64 m_limit = 20000000; bool m_busy = false;
     QWidget* m_running; QLabel* m_runningTitle; QLabel* m_runningDetail; Bar* m_runningBar;
+    class Segmented* m_goal = nullptr;
+    Bar* m_occupied = nullptr;
+    QLabel* m_total = nullptr;
+    QLabel* m_volume = nullptr;
+    Button* m_process = nullptr;
     QLabel* m_spaceFigures; Button* m_library; QLabel* m_discordFigures; Button* m_limitButton;
     QWidget* m_heaviestHost; QVBoxLayout* m_heaviest; QString m_heaviestSignature; QLabel* m_empty; Banner* m_oldCopies;
     // The heaviest shown, those ticked, and the bar that acts on them.

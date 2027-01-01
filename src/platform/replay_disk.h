@@ -10,10 +10,10 @@ namespace clipsapp {
 class ReplayDisk {
 public:
     // Throws when the folder cannot hold the buffer.
-    explicit ReplayDisk(const QString& folder);
+    explicit ReplayDisk(const QString& folder, qint64 pendingLimit = 256LL * 1048576);
     // Waits for the bytes given to be written: a clip being saved may still need them.
     ~ReplayDisk();
-    // Gives the packet its bytes on disk. Waits only if the disk is far behind.
+    // Gives the packet its bytes on disk. Rejects a full queue immediately.
     void store(EncodedPacket& packet, QByteArray data);
     // Why the buffer could not be written; empty while all is well.
     QString error() const;

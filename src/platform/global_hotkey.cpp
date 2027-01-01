@@ -1,4 +1,5 @@
 #include "global_hotkey.h"
+#include "core/i18n.h"
 #include <QCoreApplication>
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -70,16 +71,16 @@ bool GlobalHotkey::bind(const QKeySequence& sequence, QString& error) {
 #ifdef Q_OS_WIN
     const auto combination = sequence[0]; const auto modifiers = combination.keyboardModifiers();
     const UINT nativeKey = windowsVirtualKey(combination);
-    if (!nativeKey) { error = QStringLiteral("Ce raccourci n'est pas pris en charge. Choisissez par exemple Ctrl+Alt+F10."); return false; }
+    if (!nativeKey) { error = trText("Ce raccourci n'est pas pris en charge. Choisissez par exemple Ctrl+Alt+F10."); return false; }
     UINT flags = MOD_NOREPEAT;
     if (modifiers & Qt::ControlModifier) flags |= MOD_CONTROL;
     if (modifiers & Qt::AltModifier) flags |= MOD_ALT;
     if (modifiers & Qt::ShiftModifier) flags |= MOD_SHIFT;
     if (modifiers & Qt::MetaModifier) flags |= MOD_WIN;
-    if (!RegisterHotKey(nullptr, m_id, flags, nativeKey)) { error = QStringLiteral("Le raccourci est déjà utilisé ou réservé par Windows. Choisissez-en un autre."); return false; }
+    if (!RegisterHotKey(nullptr, m_id, flags, nativeKey)) { error = trText("Le raccourci est déjà utilisé ou réservé par Windows. Choisissez-en un autre."); return false; }
     m_bound = true; return true;
 #else
-    error = QStringLiteral("Les raccourcis globaux Linux seront intégrés avec le portail KDE."); return false;
+    error = trText("Les raccourcis globaux Linux seront intégrés avec le portail KDE."); return false;
 #endif
 }
 bool GlobalHotkey::nativeEventFilter(const QByteArray&, void* message, qintptr* result) {

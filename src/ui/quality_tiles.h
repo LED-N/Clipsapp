@@ -21,7 +21,7 @@ class QualityTile final : public QPushButton {
 public:
     QualityTile(const QString& title, int height, QSizeF screen, int bars = 0);
     void setLines(const QString& first, const QString& second);
-    QSize sizeHint() const override { return {120, height()}; }
+    QSize sizeHint() const override { return {height()<=40?74:120, height()}; }
 protected:
     void paintEvent(QPaintEvent*) override;
 private:

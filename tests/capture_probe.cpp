@@ -1,5 +1,6 @@
 #include "capture/replay_engine.h"
 #include "platform/source_catalog.h"
+#include "platform/windows_video.h"
 #include <QGuiApplication>
 #include <QCommandLineParser>
 #include <QDir>
@@ -21,6 +22,7 @@ int main(int argc, char** argv) {
     parser.addOption({"app", "Optional application executable to capture separately", "path"});
     parser.addOption({"microphone", "Include the default microphone"});
     parser.addOption({"window-app", "Capture a visible window of this executable instead of the screen", "path"});
+    parser.addOption({"screen", "Capture this screen target, even one that is not there", "id"});
     parser.addOption({"fps", "Frame rate", "fps", "30"});
     parser.addOption({"hevc", "Use HEVC"});
     parser.addOption({"4k", "Use 4K resolution"});
@@ -32,8 +34,11 @@ int main(int argc, char** argv) {
     parser.addOption({"seconds", "Observation duration", "seconds", "5"});
     parser.addOption({"buffer", "Replay duration", "seconds", "3"});
     parser.addOption({"automatic-audio", "Capture applications automatically"});
+    parser.addOption({"duplication", "Read the screen directly, as Clipsapp does where Windows keeps its border"});
+    parser.addOption({"cursor", "Show the pointer in the clip"});
     parser.addOption({"no-save", "Only measure memory, without saving screen content"}); parser.process(application);
     if (!parser.isSet("output")) return 2;
+    if (parser.isSet("duplication")) forceDesktopDuplication(true);
     const auto directory = QDir(parser.value("output")).absolutePath(); if (!QDir().mkpath(directory)) return 2;
     auto profile = AppConfig::defaults().profiles.first();
     const auto catalog = SourceCatalog::discover();
@@ -41,6 +46,7 @@ int main(int argc, char** argv) {
     for (const auto& target : catalog.videoTargets) if (target.id.startsWith("screen:")) { screen = target.id; break; }
     if (screen.isEmpty()) return 3;
     profile.video.targetId = screen; profile.video.fps = parser.value("fps").toInt(); profile.replay.durationSeconds = parser.value("buffer").toInt();
+    if (parser.isSet("screen")) profile.video.targetId = parser.value("screen");
     if (parser.isSet("window-app")) {
         const auto prefix = "window:" + parser.value("window-app").toCaseFolded() + '|';
         profile.video.targetId.clear();
@@ -53,7 +59,7 @@ int main(int argc, char** argv) {
     profile.video.bitrateMbps = parser.value("bitrate").toInt();
     if (parser.isSet("quality")) { profile.video.rateControl = "quality"; profile.video.quality = parser.value("quality").toInt(); }
     if (parser.isSet("thorough")) profile.video.effort = "thorough";
-    profile.video.encoder = parser.value("encoder");
+    profile.video.encoder = parser.value("encoder"); profile.video.captureCursor = parser.isSet("cursor");
     profile.sources.clear();
     profile.sources.append({"output", "Son système", parser.isSet("automatic-audio") ? SourceKind::ApplicationMix : SourceKind::Output, "@default", "Par défaut", profile.tracks[1].id, true});
     if (parser.isSet("microphone")) profile.sources.append({"microphone", "Micro", SourceKind::Microphone, "@default", "Par défaut", profile.tracks[0].id, true});
@@ -80,7 +86,7 @@ int main(int argc, char** argv) {
     const auto stats = backend->stats();
     stop = true; future.waitForFinished();
     const auto stoppedStats = backend->stats();
-    QJsonObject report{{"targetId", profile.video.targetId}, {"captureError", future.result()}, {"exportError", saved.error}, {"warning", stats.warning}, {"path", saved.path}, {"encoder", stats.encoder}, {"frames", qint64(stats.videoFrames)}, {"lost", stats.lost}, {"bufferBytes", stats.bytes}, {"seconds", stats.seconds}, {"bufferBytesAfterStop", stoppedStats.bytes}, {"secondsAfterStop", stoppedStats.seconds}, {"fps", profile.video.fps}, {"width", profile.video.width}, {"height", profile.video.height}};
+    QJsonObject report{{"targetId", profile.video.targetId}, {"captureError", future.result()}, {"exportError", saved.error}, {"warning", stats.warning}, {"screenLost", stats.screenLost}, {"standIn", stats.standIn}, {"diagnostic", QJsonArray::fromStringList(backend->report().lines)}, {"path", saved.path}, {"encoder", stats.encoder}, {"frames", qint64(stats.videoFrames)}, {"lost", stats.lost}, {"bufferBytes", stats.bytes}, {"seconds", stats.seconds}, {"bufferBytesAfterStop", stoppedStats.bytes}, {"secondsAfterStop", stoppedStats.seconds}, {"fps", profile.video.fps}, {"width", profile.video.width}, {"height", profile.video.height}};
     report.insert("memory", memory);
     const auto json = QJsonDocument(report).toJson(QJsonDocument::Indented); QFile file(QDir(directory).filePath("report.json")); if (file.open(QIODevice::WriteOnly)) file.write(json);
     std::fwrite(json.constData(), 1, size_t(json.size()), stdout);

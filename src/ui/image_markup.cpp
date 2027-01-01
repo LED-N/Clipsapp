@@ -3,34 +3,10 @@
 #include <QEvent>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QPainterPath>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
 namespace clipsapp {
-void paintMarks(QPainter& painter, const QList<Mark>& marks) {
-    painter.save(); painter.setRenderHint(QPainter::Antialiasing);
-    for (const auto& mark : marks) {
-        if (mark.points.isEmpty()) continue;
-        QPen pen(mark.color, mark.width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin); painter.setPen(pen); painter.setBrush(Qt::NoBrush);
-        const auto first = mark.points.first(), last = mark.points.last();
-        switch (mark.kind) {
-        case Mark::Pen:
-            if (mark.points.size() == 1) { painter.drawPoint(first); break; }
-            painter.drawPolyline(mark.points.data(), int(mark.points.size())); break;
-        case Mark::Rectangle: painter.drawRect(QRectF(first, last).normalized()); break;
-        case Mark::Ellipse: painter.drawEllipse(QRectF(first, last).normalized()); break;
-        case Mark::Arrow: {
-            // A head that grows with the line, filled, so that it reads at any thickness.
-            const double angle = std::atan2(last.y() - first.y(), last.x() - first.x()), head = mark.width * 3.5 + 10;
-            const QPointF left = last - QPointF(std::cos(angle - 0.45), std::sin(angle - 0.45)) * head, right = last - QPointF(std::cos(angle + 0.45), std::sin(angle + 0.45)) * head;
-            painter.drawLine(first, (left + right) / 2);
-            painter.setBrush(mark.color); QPolygonF tip{last, left, right}; painter.drawPolygon(tip); break;
-        }
-        }
-    }
-    painter.restore();
-}
 MarkupLayer::MarkupLayer(VideoCanvas* canvas) : QWidget(canvas), m_canvas(canvas) {
     setObjectName("screenshot-markup"); setAttribute(Qt::WA_TransparentForMouseEvents); setAttribute(Qt::WA_NoSystemBackground); setGeometry(canvas->rect());
     canvas->installEventFilter(this); show();

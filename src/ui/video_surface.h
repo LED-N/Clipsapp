@@ -22,6 +22,14 @@ public:
     static void giveUp();
     // Keeps an ordinary widget visible above the surfaces of its window.
     static void raiseAbove(QWidget* widget);
+    // While `view` covers its window (the full screen viewer), the surfaces of that window outside it
+    // are hidden, and shown again once it is let go (a null view). Windows shows the image of the card
+    // above whatever the window draws over it, even a window placed above it: the editor's image
+    // stayed in the middle of the full screen.
+    static void setCover(QWidget* window, QWidget* view);
+    // Called once the view that covers the window is on screen: its window goes in front of those raised above the video.
+    static void coverShown();
+    void setVisible(bool visible) override;
     // From the thread of the player: the image that is due.
     void present(const GpuFrame& frame);
     // The part of the image that is shown, in its own pixels, and its place in pixels of the screen.
@@ -41,6 +49,9 @@ protected:
     bool event(QEvent* event) override;
 private:
     QSize deviceSize() const;
+    bool covered() const;
     std::unique_ptr<GpuOutput> m_output;
+    // Hidden by a cover while it would have been shown: it comes back when the cover goes.
+    bool m_restore = false;
 };
 }

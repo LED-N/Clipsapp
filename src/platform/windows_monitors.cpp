@@ -1,4 +1,5 @@
 #include "windows_monitors.h"
+#include "core/i18n.h"
 #include <QHash>
 #include <QRegularExpression>
 #include <windows.h>
@@ -44,11 +45,12 @@ QList<WindowsMonitor> windowsMonitors() {
     return monitors;
 }
 QString monitorTargetId(const WindowsMonitor& monitor) { return QStringLiteral("screen:") + (monitor.path.isEmpty() ? monitor.device : monitor.path); }
+QString monitorName(const WindowsMonitor& monitor) { return monitor.number ? trText("Écran %1").arg(monitor.number) : trText("Écran"); }
 QString monitorLabel(const WindowsMonitor& monitor) {
-    QStringList parts{monitor.number ? QStringLiteral("Écran %1").arg(monitor.number) : QStringLiteral("Écran")};
+    QStringList parts{monitorName(monitor)};
     if (!monitor.name.isEmpty()) parts << monitor.name;
     parts << QStringLiteral("%1 × %2").arg(monitor.area.width()).arg(monitor.area.height());
-    if (monitor.primary) parts << QStringLiteral("principal");
+    if (monitor.primary) parts << trText("principal");
     return parts.join(QStringLiteral(" · "));
 }
 std::optional<WindowsMonitor> findMonitor(const QString& targetId, const QList<WindowsMonitor>& monitors) {
@@ -60,6 +62,12 @@ std::optional<WindowsMonitor> findMonitor(const QString& targetId, const QList<W
     return {};
 }
 std::optional<WindowsMonitor> findMonitor(const QString& targetId) { return findMonitor(targetId, windowsMonitors()); }
+QList<WindowsMonitor> captureCandidates(const QString& targetId, const QList<WindowsMonitor>& monitors) {
+    QList<WindowsMonitor> candidates; const auto chosen = findMonitor(targetId, monitors);
+    if (chosen) candidates.append(*chosen);
+    for (const bool primary : {true, false}) for (const auto& monitor : monitors) if (monitor.primary == primary && (!chosen || monitor.handle != chosen->handle)) candidates.append(monitor);
+    return candidates;
+}
 QString stableMonitorTarget(const QString& targetId) {
     if (!targetId.startsWith(QLatin1String("screen:\\\\.\\"))) return targetId;
     const auto monitor = findMonitor(targetId);

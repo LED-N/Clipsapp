@@ -1,4 +1,5 @@
 #pragma once
+#include "core/capture_pace.h"
 #include <QMainWindow>
 #include <QFutureWatcher>
 #include <QPointer>
@@ -8,6 +9,7 @@
 #include "core/clip_library.h"
 #include "capture/replay_engine.h"
 #include "platform/global_hotkey.h"
+class QPushButton;
 class QAction;
 class QCloseEvent;
 class QShowEvent;
@@ -17,6 +19,7 @@ class QTimer;
 class QVBoxLayout;
 
 namespace clipsapp {
+class JournalPage;
 class Button;
 class ClipEditor;
 class FolderWatcher;
@@ -37,7 +40,7 @@ class ThumbnailCache;
 class ToastHost;
 class MainWindow final : public QMainWindow {
 public:
-    enum Page { Library, Compressor, Settings, Editor, Onboarding, Screenshots, ScreenshotView };
+    enum Page { Library, Compressor, Settings, Editor, Onboarding, Screenshots, ScreenshotView, Journal };
     explicit MainWindow(QString configDirectory, QWidget* parent = nullptr, ClipTrashOperation trashOperation = {});
     QJsonObject smokeReport() const;
     bool smokeCheck(QString& error);
@@ -63,15 +66,19 @@ public:
     // From now on the replay starts by itself, as the settings say. Tests never call it: nothing
     // they run captures the screen. "atLogin" leaves the session time to settle first.
     void beginAutoReplay(bool atLogin);
+    // What « Copier le diagnostic » puts on the clipboard, for this load of the machine. "findings" receives how many points it puts first.
+    QString diagnosticText(const MachineLoad& load, int* findings = nullptr);
     // From now on the screenshot shortcut works, whether the replay runs or not. Tests never call it:
     // a shortcut is the whole system's, and the copy of Clipsapp in use may hold it.
     void armShortcuts();
     // A screenshot of the captured screen, as the shortcut takes it.
-    void takeScreenshot();
+    void takeScreenshot(bool wholeScreen = false);
     // What the recording shortcut does: starts a recording, the replay with it if it is stopped, or stops it.
     void toggleRecording();
     // A crash report left by the previous launch.
     void announceCrash(const QString& report);
+    // Clipsapp Lab opened for the first time, with the settings of Clipsapp.
+    void announceLabSettings();
     // Brings the window back from the notification area, as when the application is started again.
     void surface();
     // The window of the application: closing it for good, from its icon or from an update, ends the program.
@@ -81,7 +88,22 @@ public:
 protected:
     void closeEvent(QCloseEvent* event) override;
     void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
 private:
+    // The parts of the constructor, called in this order: the icon of the notification area, then
+    // what each part of the window and each task in the background answers.
+    void buildTray();
+    void connectReplay();
+    void connectLibrary();
+    void connectScreenshots();
+    void connectCompressor();
+    void connectSettings();
+    void connectUpdates();
+    void connectEditor();
+    void connectOnboarding();
+    void connectFileTasks();
+    void watchLibraryFolder();
     QWidget* buildRail();
     void rebuildRail();
     void updateNav();
@@ -94,9 +116,19 @@ private:
     void refreshOldCopies();
     void updateBusy();
     // The compressor on these clips, for a goal (CompressorDialog::Goal) or to choose one; with no clip, the library compressing in the background.
-    void openCompressor(QStringList paths, int goal, bool fromEditor = false, bool library = false);
+    void openCompressor(QStringList paths, int goal, bool fromEditor = false, bool library = false, bool quick = false);
     void savedFeedback(const QString& path);
+    // Classifying puts each file in the folder of its game, created when needed; « Revenir au dossier
+    // d'origine » ("game" empty) takes it back where it was. What stays where it is only changes its label.
     void classifyClips(const QStringList& paths, const QString& game);
+    // The folder a file goes into when classified under "game", empty when it stays where it is.
+    QString filingFolder(const QString& path, const QString& game) const;
+    void startFiling(const QList<Filed>& plan, const QList<FileMove>& moves, bool automatic);
+    void finishFiling(QList<Filed> plan, const FileMoves& result, bool automatic);
+    // Once both lists are read: the clips classified before classifying moved files go to the folder of their game.
+    void fileClassifiedClips();
+    // Files being deleted, renamed or moved: the lists and the editor wait for them.
+    bool filesBusy() const;
     // Asked first unless "confirmed"; "permanent" skips the trash of the system.
     void deleteClips(QStringList paths, bool confirmed = false, bool permanent = false);
     void renameClip(const QString& path, const QString& name);
@@ -114,7 +146,21 @@ private:
     void screenshotFromClip(const QString& path, qint64 positionMs, const QRect& crop);
     void screenshotDone();
     void bindScreenshotHotkey(bool announce);
+    void bindRegionHotkey();
+    void captureRegion();
+    QPointer<QWidget> m_regionOverlay, m_captureNotice;
+    void notifyCapture(const QString& title, const QString& detail);
+    GlobalHotkey* m_regionHotkey;
     void bindRecordHotkey(bool announce);
+    // The shortcut of the bookmarks; a bookmark set now; those a clip or a recording that
+    // ran from "startedAt" to "endedAt" holds, kept with it; and what is kept of them beside the settings.
+    void bindMarkHotkey(bool announce);
+    void noteMark();
+    void keepMarks(const QString& path, qint64 startedAt, qint64 endedAt);
+    void loadMarks();
+    bool saveMarks();
+    QSet<QString> m_protected;
+    QPointer<QWidget> m_pendingTrash;
     // The logo in the colors of the theme, on the window and its icon; with "files", the Start menu's too.
     void refreshIcons(bool files);
     // The game a clip or a screenshot belongs to: its classification, or its folder. Empty when it has none.
@@ -151,7 +197,7 @@ private:
     LibraryLabels m_labels;
     AppConfig m_config, m_saved;
     QString m_loadError, m_replayError;
-    bool m_rescanPending = false, m_shareRescanPending = false, m_restartPending = false, m_scanned = false;
+    bool m_rescanPending = false, m_shareRescanPending = false, m_restartPending = false, m_scanned = false, m_diagnosing = false;
     ReplayEngine* m_replay;
     GlobalHotkey* m_globalHotkey;
     QList<ClipEntry> m_clips;
@@ -164,6 +210,8 @@ private:
     QFutureWatcher<LibraryScan>* m_shareScan;
     QFutureWatcher<ClipRename>* m_rename;
     QString m_renaming;
+    // The files a classification moves, what each is classified under, and the clip the editor opens again after.
+    QFutureWatcher<FileMoves>* m_move; QList<Filed> m_filing; QString m_reopenAfterMove; bool m_filingAutomatic = false, m_classifiedFiled = false; QStringList m_selectShotsAfterScan;
     ClipTrashOperation m_trashOperation; bool m_trashPermanent = false;
     DiscordBatch* m_batch;
     QPointer<CompressorDialog> m_compressDialog;
@@ -172,9 +220,13 @@ private:
     ThumbnailCache* m_cache;
     ToastHost* m_toasts;
     ReplayStrip* m_strip;
-    QWidget* m_rail;
-    QWidget* m_clipsNav; QWidget* m_compressNav; QWidget* m_settingsNav; QVBoxLayout* m_subNav; QWidget* m_subNavHost;
+    QWidget* m_rail = nullptr;
+    QWidget* m_clipsNav; QWidget* m_compressNav; QWidget* m_settingsNav;
     QStackedWidget* m_pages;
+    JournalPage* m_journal;
+    QPushButton* m_versionButton;
+    Page m_previousPage=Library;
+    void openJournal(QString previous);
     LibraryPage* m_library;
     CompressorPage* m_compressor;
     SettingsPage* m_settings;
@@ -189,11 +241,17 @@ private:
     QString m_configDirectory, m_loginLocation, m_scanWarning, m_themeIcon; bool m_trayStart = false;
     AutoReplay m_auto; QTimer* m_autoWatch; bool m_autoArmed = false;
     // The folder of the clips, followed for what the Explorer adds, renames or removes in it.
+    QString m_writingRecording;
     FolderWatcher* m_folderWatch; QTimer* m_folderSettle; bool m_folderLibrary = false, m_folderSharing = false, m_folderShots = false;
     // Screenshots: their page, their editor, what the folder holds, the shortcut and the capture under way.
     LibraryPage* m_shots; ScreenshotEditor* m_shotEditor; ImageViewer* m_imageViewer = nullptr; QList<ClipEntry> m_images; QSet<QString> m_freshShots;
     QFutureWatcher<LibraryScan>* m_imageScan; bool m_imageRescanPending = false, m_imagesScanned = false;
     GlobalHotkey* m_shotHotkey; GlobalHotkey* m_recordHotkey; bool m_shortcutsArmed = false; QFutureWatcher<QString>* m_shotTask;
-    QWidget* m_shotsNav; QVBoxLayout* m_shotSubNav; QWidget* m_shotSubNavHost; int m_shotFilter = 0; QString m_shotGame, m_mixAskedGame, m_shotLabel;
+    // When bookmarks were set, when the last clip was asked for and the recording started and
+    // was asked to stop (ms of the clock), and the bookmarks of each clip, in ms from its start.
+    QHash<QString,QHash<qint64,QString>> m_markLabels;
+    QHash<QString,QIcon> m_gameIcons;
+    GlobalHotkey* m_markHotkey; QList<qint64> m_markTimes; qint64 m_saveAskedAt = 0, m_recordStartedAt = 0, m_recordStopAskedAt = 0; QHash<QString, QList<qint64>> m_marks;
+    QWidget* m_shotsNav; int m_shotFilter = 0; QString m_shotGame, m_mixAskedGame, m_shotLabel;
 };
 }

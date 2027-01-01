@@ -1,6 +1,8 @@
 #include "widgets.h"
 #include "video_surface.h"
+#include <QCoreApplication>
 #include <QEvent>
+#include <QScreen>
 #include <QFocusEvent>
 #include <QHBoxLayout>
 #include <QLineEdit>
@@ -21,7 +23,7 @@ namespace {
 void applyRole(QLabel* target, const char* role) {
     struct RoleFont { const char* role; int pixels; QFont::Weight weight; };
     static const RoleFont fonts[]{{"small", 12, QFont::Normal}, {"hint", 12, QFont::Normal}, {"small3", 12, QFont::Normal}, {"danger", 12, QFont::Normal}, {"warn", 12, QFont::Normal}, {"warnText", 12, QFont::Normal},
-        {"lbl", 12, QFont::DemiBold}, {"cap", 11, QFont::Bold}, {"strong", 13, QFont::DemiBold}, {"bold", 13, QFont::Bold}, {"h2", 14, QFont::Bold}, {"clip", 15, QFont::Bold}, {"dialog", 17, QFont::Bold}, {"title", 22, QFont::Bold}, {"display", 26, QFont::Bold}};
+        {"lbl", 12, QFont::DemiBold}, {"cap", 11, QFont::Bold}, {"strong", 13, QFont::DemiBold}, {"bold", 13, QFont::Bold}, {"h2", 15, QFont::DemiBold}, {"clip", 15, QFont::Bold}, {"dialog", 17, QFont::Bold}, {"title", 24, QFont::Bold}, {"display", 26, QFont::Bold}};
     target->setProperty("role", role);
     for (const auto& entry : fonts) if (qstrcmp(entry.role, role) == 0) target->setFont(uiFont(entry.pixels, entry.weight));
 }
@@ -51,28 +53,74 @@ QHBoxLayout* centered(QWidget* widget) { auto* row = new QHBoxLayout; row->setCo
 void followVisibility(QWidget* child, const QWidget* parent) {
     if (parent && parent->window()->testAttribute(Qt::WA_DontShowOnScreen)) child->setAttribute(Qt::WA_DontShowOnScreen, true);
 }
+WindowCover::WindowCover(QWidget* view, std::function<void()> leave) : QObject(view), m_view(view), m_leave(std::move(leave)) {}
+void WindowCover::show() {
+    auto* window = m_view->window(); if (m_window) return;
+    m_window = window; m_state = window->windowState(); m_wasHidden = !window->isVisible();
+    // Off screen, in the tests, or asked to stay in the window as it is, the window keeps its size.
+    m_full = !window->testAttribute(Qt::WA_DontShowOnScreen) && !m_view->property("windowed").toBool();
+    if (m_full) {
+        // Its own place among the windows of the card: the image of the editor, below, never shows through.
+        // The rest of the interface stays drawn as one picture: no window is made for its neighbours.
+        QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
+        m_view->setAttribute(Qt::WA_DontCreateNativeAncestors); m_view->setAttribute(Qt::WA_NativeWindow);
+        window->setWindowState((m_state & ~Qt::WindowMinimized) | Qt::WindowFullScreen); window->show();
+    }
+    // The image of the editor, shown by the card, would stay above the view whatever the order of the windows.
+    VideoSurface::setCover(window, m_view);
+    m_view->setGeometry(window->rect()); m_view->show(); m_view->raise();
+    // Raised again where Qt already holds it for the last widget of the window: the windows of the buttons laid over
+    // the image of the editor may have gone in front of it since.
+    VideoSurface::coverShown();
+    window->installEventFilter(this); window->raise(); window->activateWindow();
+}
+void WindowCover::release() {
+    if (!m_window) return;
+    auto* window = m_window.data(); m_window.clear(); window->removeEventFilter(this);
+    VideoSurface::setCover(window, nullptr);
+    if (m_full) { window->setWindowState(m_state & ~Qt::WindowMinimized); if (m_wasHidden) window->hide(); }
+}
+bool WindowCover::eventFilter(QObject* watched, QEvent* event) {
+    if (watched != m_window) return false;
+    switch (event->type()) {
+    case QEvent::Resize: m_view->setGeometry(m_window->rect()); m_view->raise(); break;
+    // Alt F4 or the taskbar leave the view, as Échap does; the application quitting goes on.
+    case QEvent::Close:
+        if (event->spontaneous()) { event->ignore(); QMetaObject::invokeMethod(this, [this] { if (m_window) m_leave(); }, Qt::QueuedConnection); return true; }
+        m_leave(); break;
+    // Put away behind the notification area. Minimized, the window keeps the view for its return.
+    case QEvent::Hide: if (!event->spontaneous()) QMetaObject::invokeMethod(this, [this] { if (m_window) m_leave(); }, Qt::QueuedConnection); break;
+    default: break;
+    }
+    return false;
+}
 QMenu* popupMenu(QWidget* parent) {
     auto* menu = new QMenu(parent); menu->setWindowFlags(menu->windowFlags() | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
     menu->setAttribute(Qt::WA_TranslucentBackground); followVisibility(menu, parent); return menu;
 }
+QString clockText(qint64 ms) { const auto seconds = std::max<qint64>(0, ms) / 1000; return QString("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, QLatin1Char('0')); }
 QString timeText(qint64 ms) { return QString("%1:%2.%3").arg(ms / 60000, 2, 10, QLatin1Char('0')).arg(ms / 1000 % 60, 2, 10, QLatin1Char('0')).arg(ms % 1000, 3, 10, QLatin1Char('0')); }
 
 QSize kbdSize(const QString& keys) { return {QFontMetrics(uiFont(11, QFont::DemiBold)).horizontalAdvance(keys) + 12, 18}; }
 void paintKbd(QPainter& painter, const QRectF& rect, const QString& keys, const QColor& color) {
-    painter.save(); painter.setRenderHint(QPainter::Antialiasing); painter.setOpacity(painter.opacity() * 0.72);
-    painter.setPen(QPen(color, 1)); painter.setBrush(Qt::NoBrush); painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 4, 4);
-    painter.setFont(uiFont(11, QFont::DemiBold)); painter.drawText(rect, Qt::AlignCenter, keys); painter.restore();
+    // A quiet chip without an outline, so that a key never weighs as much as the label it follows.
+    const bool onAccent = color == tk::onAccent; QColor fill = onAccent ? tk::onAccent : tk::chip; if (onAccent) fill.setAlpha(40);
+    painter.save(); painter.setRenderHint(QPainter::Antialiasing); painter.setPen(Qt::NoPen); painter.setBrush(fill); painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 3, 3);
+    painter.setFont(uiFont(11, QFont::DemiBold)); painter.setPen(onAccent || color == tk::textOff ? color : tk::text3); painter.drawText(rect, Qt::AlignCenter, keys); painter.restore();
 }
 
 Button::Button(const QString& text, Variant variant, Size size, QWidget* parent) : QPushButton(text, parent), m_variant(variant), m_size(size) {
     setAttribute(Qt::WA_Hover); setCursor(Qt::PointingHandCursor); setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
     if (variant == Segment || variant == Tool) setCheckable(true);
     if (variant == Tool) setFixedSize(26, 26);
+    if (variant == Round) setFixedSize(36, 36);
 }
 Button::Button(const QString& iconName, const QString& text, Variant variant, Size size, QWidget* parent) : Button(text, variant, size, parent) { m_icon = iconName; }
-QFont Button::textFont() const { return uiFont(m_size == Small ? 12 : m_size == Large ? 14 : 13, QFont::DemiBold); }
+// Bold is kept for the main action of a screen; the other buttons are written a step lighter.
+QFont Button::textFont() const { return uiFont(m_size == Small ? 12 : m_size == Large ? 14 : 13, m_variant != Primary && m_variant != DangerSolid ? QFont::Medium : QFont::DemiBold); }
 QSize Button::sizeHint() const {
     if (m_variant == Tool) return {26, 26};
+    if (m_variant == Round) return {36, 36};
     const int height = m_variant == Segment ? 28 : heightOf(m_size);
     if (text().isEmpty() && m_kbd.isEmpty() && m_trailing.isEmpty()) return {height, height};
     const int gap = m_size == Small || m_variant == Segment ? 6 : 8, padding = m_padding >= 0 ? m_padding : m_variant == Segment ? 12 : m_size == Small ? 10 : m_size == Large ? 18 : 14;
@@ -97,27 +145,41 @@ void Button::paintEvent(QPaintEvent*) {
     QColor background = Qt::transparent, border = Qt::transparent, foreground = tk::text;
     switch (m_variant) {
     case Secondary:
-        background = off ? tk::mix(tk::window, tk::raised, 0.4) : down ? tk::press : over ? tk::hover : tk::raised; border = off ? tk::lineSoft : over ? tk::lineHover : tk::lineStrong; break;
+        // A flat surface taken from the theme, without an outline; outlines are left to the fields.
+        background = off ? tk::surface : down ? tk::lineStrong : over ? tk::press : tk::mix(tk::window,tk::text,.078);
+        border=over?tk::lineStrong:tk::line;break;
     case Primary:
         background = border = off ? tk::accentOff : down ? tk::accentPress : over ? tk::accentHover : tk::accent; foreground = off ? tk::onAccentOff : tk::onAccent; break;
     case Ghost:
         if (!off) background = down ? tk::hover : over ? tk::raised : QColor(Qt::transparent);
-        foreground = over || down ? tk::text : tk::text2; break;
+        foreground = over || down ? tk::text : tk::text2;
+        if(!off && (on || objectName()=="review-bookmarks")) {
+            foreground=tk::accent;
+            background=over?tk::mix(tk::accentSoft,tk::accent,.1):tk::accentSoft;
+        }
+        break;
     case Danger:
-        background = off ? tk::mix(tk::window, tk::raised, 0.4) : down ? tk::mix(tk::dangerSoft, tk::danger, 0.1) : over ? tk::dangerSoft : tk::dangerBg; border = off ? tk::lineSoft : over ? tk::mix(tk::dangerLine, tk::danger, 0.15) : tk::dangerLine; foreground = tk::danger; break;
+        if (!off) background = down ? tk::mix(tk::dangerSoft, tk::danger, 0.2) : over ? tk::dangerSoft : QColor(Qt::transparent);
+        if(!off&&!over&&!down){background=tk::mix(tk::window,tk::danger,.085);border=tk::mix(tk::window,tk::danger,.2);}
+        foreground = tk::danger; break;
     case DangerSolid:
         background = border = off ? tk::dangerSoft : over ? QColor(0xEE, 0x82, 0x87) : QColor(0xE5, 0x66, 0x6D); foreground = QColor(0x2A, 0x08, 0x0B); break;
     case Segment:
-        if (on) background = tk::selected;
-        foreground = on || over ? tk::text : tk::text2; break;
+        if (on) background = tk::accentSoft;
+        foreground = on ? tk::accent : over ? tk::text : tk::text2; break;
+    case Round:
+        // The text color of the theme as a disc, the icon in the color of its background: play, in a player.
+        background = off ? tk::raised : down ? tk::mix(tk::text, tk::window, 0.28) : over ? tk::mix(tk::text, tk::window, 0.12) : tk::text; foreground = tk::window; break;
     case Tool:
         if (on) { background = tk::warnSoft; border = tk::mix(tk::warnLine, tk::warn, 0.1); foreground = tk::warn; }
         else { if (over) background = tk::chip; foreground = over ? tk::text : tk::text2; }
         break;
     }
+    if(objectName()=="replay-primary"){background=Qt::transparent;border=Qt::transparent;}
     if (m_color.isValid() && m_variant != Primary) foreground = m_color;
+    if(objectName()=="replay-primary" && over)foreground=tk::text;
     if (off && m_variant != Primary) foreground = tk::textOff;
-    const double radius = m_variant == Segment || m_variant == Tool ? 5 : 6;
+    const double radius = m_variant == Round ? height() / 2.0 : m_variant == Segment || m_variant == Tool ? 8 : 10;
     painter.setPen(border.alpha() ? QPen(border, 1) : QPen(Qt::NoPen)); painter.setBrush(background);
     // A theme with a gradient gives it to its main buttons; hovered or pressed, they take its first color.
     if (m_variant == Primary && tk::accentGradient && !off && !down && !over) { painter.setPen(Qt::NoPen); painter.setBrush(accentBrush(rect())); }
@@ -125,7 +187,8 @@ void Button::paintEvent(QPaintEvent*) {
     if (m_keyboardFocus && hasFocus()) { painter.setPen(QPen(tk::info, 2)); painter.setBrush(Qt::NoBrush); painter.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), radius, radius); }
 
     const int gap = m_size == Small || m_variant == Segment ? 6 : 8; const auto font = textFont(); const QFontMetrics metrics(font);
-    if (text().isEmpty() && m_kbd.isEmpty() && m_trailing.isEmpty()) { paintIcon(painter, m_icon, QRectF((width() - 16) / 2.0, (height() - 16) / 2.0, 16, 16), foreground); return; }
+    if (objectName()=="replay-primary"){paintIcon(painter,m_icon,QRectF((width()-21)/2.,(height()-21)/2.,21,21),foreground);return;}
+    if (text().isEmpty() && m_kbd.isEmpty() && m_trailing.isEmpty()) { paintIcon(painter, m_icon, QRectF((width() - 16) / 2.0 + (m_variant == Round && m_icon == QLatin1String("play") ? 1 : 0), (height() - 16) / 2.0, 16, 16), foreground); return; }
     const int padding = m_padding >= 0 ? m_padding : m_variant == Segment ? 12 : m_size == Small ? 10 : m_size == Large ? 18 : 14;
     const QSize kbd = m_kbd.isEmpty() ? QSize() : kbdSize(m_kbd);
     int fixed = 0;
@@ -255,6 +318,8 @@ void Segmented::addOption(const QString& text, const QString& iconName) {
     if (m_current < 0) { m_current = 0; button->setChecked(true); }
 }
 void Segmented::setOptionText(int index, const QString& text) { if (index >= 0 && index < m_buttons.size()) m_buttons[index]->setText(text); }
+void Segmented::setOptionEnabled(int index, bool enabled) { if (index >= 0 && index < m_buttons.size()) m_buttons[index]->setEnabled(enabled); }
+void Segmented::setOptionPadding(int padding) { for (auto* button : std::as_const(m_buttons)) button->setPadding(padding); }
 void Segmented::setCurrentIndex(int index) {
     if (index < 0 || index >= m_buttons.size()) return;
     const bool changed = index != m_current; m_current = index;
@@ -280,7 +345,10 @@ Keycaps::Keycaps(QWidget* parent, bool large) : QWidget(parent), m_large(large) 
 QStringList Keycaps::keyNames(const QKeySequence& sequence) {
     const auto textForm = sequence.toString(QKeySequence::PortableText); auto names = textForm.split('+', Qt::SkipEmptyParts);
     if (textForm.endsWith('+')) names.append(QStringLiteral("+"));
-    for (auto& name : names) if (name == QLatin1String("Meta")) name = QStringLiteral("Win");
+    for (auto& name : names) {
+        if (name == QLatin1String("Meta")) name = QStringLiteral("Win");
+        if (name == QLatin1String("Print")) name = QStringLiteral("Impr. écran");
+    }
     // A key of the numeric keypad is one key, written with its mark: « Num + », « Num 5 ».
     for (int index = int(names.size()) - 2; index >= 0; --index) if (names[index] == QLatin1String("Num")) { names[index] += QLatin1Char(' ') + names[index + 1]; names.removeAt(index + 1); }
     return names;
@@ -336,16 +404,6 @@ void DashedButton::paintEvent(QPaintEvent*) {
     const auto font = uiFont(13, QFont::DemiBold); const double content = 16 + 8 + QFontMetrics(font).horizontalAdvance(text()), x = (width() - content) / 2;
     paintIcon(painter, m_icon, QRectF(x, (height() - 16) / 2.0, 16, 16), color); painter.setFont(font); painter.setPen(color); painter.drawText(QRectF(x + 24, 0, content, height()), Qt::AlignVCenter | Qt::AlignLeft, text());
 }
-TabButton::TabButton(const QString& iconName, const QString& text, QWidget* parent) : QPushButton(text, parent), m_icon(iconName) { setCheckable(true); setAutoExclusive(true); setAttribute(Qt::WA_Hover); setCursor(Qt::PointingHandCursor); }
-QSize TabButton::sizeHint() const { return {QFontMetrics(uiFont(13, QFont::DemiBold)).horizontalAdvance(text()) + 16 + 8 + 4, 40}; }
-void TabButton::paintEvent(QPaintEvent*) {
-    QPainter painter(this); const QColor color = isChecked() || underMouse() ? tk::text : tk::text2;
-    paintIcon(painter, m_icon, QRectF(2, (height() - 2 - 16) / 2.0, 16, 16), color); painter.setFont(uiFont(13, QFont::DemiBold)); painter.setPen(color);
-    painter.drawText(QRectF(26, 0, width() - 26, height() - 2), Qt::AlignVCenter | Qt::AlignLeft, text());
-    if (isChecked()) painter.fillRect(QRectF(0, height() - 2, width(), 2), tk::accent);
-    if (hasFocus() && property("keyboardFocus").toBool()) { painter.setPen(QPen(tk::info, 2)); painter.drawRect(rect().adjusted(1, 1, -1, -1)); }
-}
-
 ChoiceBox::ChoiceBox(QWidget* parent) : QComboBox(parent) { setCursor(Qt::PointingHandCursor); setFocusPolicy(Qt::StrongFocus); setMaxVisibleItems(14); }
 void ChoiceBox::paintEvent(QPaintEvent* event) {
     QComboBox::paintEvent(event);
@@ -409,8 +467,21 @@ void ModalDialog::setHeadingTexts(const QString& title, const QString& subtitle)
     if (!m_title) return;
     m_title->setText(title); m_subtitle->setText(subtitle); m_subtitle->setVisible(!subtitle.isEmpty());
 }
+// The width of a dialog is set, and its height is the one its content takes at that width. adjustSize() gives the height
+// the content takes at the width it would like, which is another: wherever a text then folds on fewer lines a gap is
+// left, and the part of the dialog that can grow takes it.
+void ModalDialog::fitHeight() {
+    auto* box = layout(); if (!box) return;
+    box->activate(); const bool folds = box->hasHeightForWidth();
+    int wanted = folds ? box->totalHeightForWidth(width()) : box->totalSizeHint().height();
+    // Never taller than the screen, as far as what it holds can be made smaller.
+    if (const auto* display = screen()) wanted = std::min(wanted, std::max(folds ? box->totalMinimumHeightForWidth(width()) : box->totalMinimumSize().height(), display->availableGeometry().height() - 48));
+    if (wanted > 0 && (wanted != height() || wanted != minimumHeight() || wanted != maximumHeight())) setFixedHeight(wanted);
+}
+// What it holds changed: the dialog follows.
+bool ModalDialog::event(QEvent* event) { const bool done = QDialog::event(event); if (event->type() == QEvent::LayoutRequest) fitHeight(); return done; }
 void ModalDialog::refit() {
-    adjustSize();
+    fitHeight();
     if (auto* owner = parentWidget(); owner && isVisible()) { auto* top = owner->window(); move(top->mapToGlobal(top->rect().center()) - QPoint(width() / 2, height() / 2)); }
 }
 void ModalDialog::paintEvent(QPaintEvent*) {
@@ -419,11 +490,11 @@ void ModalDialog::paintEvent(QPaintEvent*) {
 }
 void ModalDialog::showEvent(QShowEvent* event) {
     if (auto* owner = parentWidget()) {
-        auto* top = owner->window(); adjustSize();
+        auto* top = owner->window(); fitHeight();
         if (m_aside) { move(top->mapToGlobal(QPoint(top->width() - width() - 24, 72))); QDialog::showEvent(event); return; }
         if (!m_scrim) { m_scrim = new Scrim(top); m_scrim->setGeometry(top->rect()); m_scrim->show(); m_scrim->raise(); for (auto* surface : top->findChildren<VideoSurface*>()) surface->setDimmed(true); }
         move(top->mapToGlobal(top->rect().center()) - QPoint(width() / 2, height() / 2));
-    }
+    } else fitHeight();
     QDialog::showEvent(event);
 }
 void ModalDialog::hideEvent(QHideEvent* event) {
@@ -446,7 +517,7 @@ bool askText(QWidget* parent, const QString& title, const QString& subtitle, con
 namespace {
 class Toast final : public QFrame {
 public:
-    Toast(ToastHost::Kind kind, const QString& title, const QString& text, QList<ToastAction> actions, const QString& iconName, bool lasting, QWidget* parent) : QFrame(parent) {
+    Toast(ToastHost::Kind kind, const QString& title, const QString& text, QList<ToastAction> actions, const QString& iconName, bool lasting, int leavesAfterMs, QWidget* parent) : QFrame(parent) {
         setObjectName("toast"); setFixedWidth(360);
         setThemedStyleSheet(this, QStringLiteral("QFrame#toast { background: {raised}; border: 1px solid %1; border-radius: 8px; }").arg(kind == ToastHost::Error ? "{dangerLine}" : kind == ToastHost::Warn ? "{warnLine}" : "{lineStrong}"));
         static const char* names[]{"ok", "share", "warn", "err"}; const QColor colors[]{tk::accent, tk::info, tk::warn, tk::danger};
@@ -466,8 +537,9 @@ public:
         auto* dismiss = new Button(QStringLiteral("x"), QString(), Button::Ghost, Button::Small); dismiss->setAccessibleName(QStringLiteral("Fermer")); dismiss->setFocusPolicy(Qt::NoFocus);
         layout->addWidget(dismiss, 0, Qt::AlignTop); connect(dismiss, &QPushButton::clicked, this, &QWidget::close);
         setAttribute(Qt::WA_DeleteOnClose);
-        // Success and information leave by themselves; a warning or an error waits for the user.
-        if ((kind == ToastHost::Ok || kind == ToastHost::Info) && !lasting) { m_timer = new QTimer(this); m_timer->setSingleShot(true); m_timer->setInterval(6000); connect(m_timer, &QTimer::timeout, this, &QWidget::close); m_timer->start(); }
+        // Success and information leave by themselves; a warning or an error waits for the user, unless it was given a time.
+        const int wait = leavesAfterMs > 0 ? leavesAfterMs : (kind == ToastHost::Ok || kind == ToastHost::Info) && !lasting ? 6000 : 0;
+        if (wait) { m_timer = new QTimer(this); m_timer->setSingleShot(true); m_timer->setInterval(wait); connect(m_timer, &QTimer::timeout, this, &QWidget::close); m_timer->start(); }
     }
 protected:
     void enterEvent(QEnterEvent*) override { if (m_timer) m_timer->stop(); }
@@ -477,8 +549,8 @@ private:
 };
 }
 ToastHost::ToastHost(QWidget* area) : QObject(area), m_area(area) { area->installEventFilter(this); }
-void ToastHost::show(Kind kind, const QString& title, const QString& text, QList<ToastAction> actions, const QString& iconName, bool lasting) {
-    auto* toast = new Toast(kind, title, text, std::move(actions), iconName, lasting, m_area);
+QWidget* ToastHost::show(Kind kind, const QString& title, const QString& text, QList<ToastAction> actions, const QString& iconName, bool lasting, int leavesAfterMs) {
+    auto* toast = new Toast(kind, title, text, std::move(actions), iconName, lasting, leavesAfterMs, m_area);
     connect(toast, &QObject::destroyed, this, [this] { layout(); });
     m_toasts.append(toast);
     m_toasts.erase(std::remove_if(m_toasts.begin(), m_toasts.end(), [](const auto& entry) { return entry.isNull(); }), m_toasts.end());
@@ -486,6 +558,7 @@ void ToastHost::show(Kind kind, const QString& title, const QString& text, QList
     // Over an image the graphics card shows itself, a notification needs a window of its own.
     VideoSurface::raiseAbove(toast);
     toast->show(); toast->raise(); layout();
+    return toast;
 }
 void ToastHost::layout() {
     int y = m_area->height() - m_inset;

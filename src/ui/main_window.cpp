@@ -1,4 +1,15 @@
+#include "panorama.h"
+#include <QFileIconProvider>
+#include <QLineEdit>
 #include "main_window.h"
+#include "diagnostic_report.h"
+#include "region_capture.h"
+#include "review_pane.h"
+#include <QResizeEvent>
+#include "platform/gamepad.h"
+#include <QScreen>
+#include <QGuiApplication>
+#include <QCursor>
 #include "clip_editor.h"
 #include "clip_feedback.h"
 #include "clip_list.h"
@@ -19,18 +30,28 @@
 #include "update_service.h"
 #include "widgets.h"
 #include "core/app_log.h"
+#include "core/diagnostic.h"
+#include "capture/history.h"
+#include <QStandardPaths>
 #include "core/game_identity.h"
+#include "core/variant.h"
 #include "platform/folder_watch.h"
 #include "platform/game_detection.h"
 #include "platform/login_start.h"
 #include "platform/start_menu.h"
 #include "platform/system_info.h"
+#include "platform/system_load.h"
 #include "media/clip_reader.h"
 #ifdef Q_OS_WIN
 #include "platform/windows_monitors.h"
 #include "platform/windows_video.h"
 #endif
 #include <QApplication>
+#include <QKeySequenceEdit>
+#include <QSaveFile>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QDateTime>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QDesktopServices>
@@ -46,9 +67,9 @@
 #include <QPainter>
 #include <QProcess>
 #include <QRegularExpression>
-#include <QScrollArea>
 #include <QShortcut>
 #include <QStackedWidget>
+#include <QStorageInfo>
 #include <QSystemTrayIcon>
 #include <QTimer>
 #include <QUrl>
@@ -60,29 +81,51 @@
 namespace clipsapp {
 namespace {
 const QString unclassified = QStringLiteral("Non classé");
+// One page of the narrow side bar: its icon above its name.
 class NavButton final : public QPushButton {
 public:
-    NavButton(const QString& iconName, const QString& text, bool sub = false) : QPushButton(text), m_icon(iconName), m_sub(sub) { setCheckable(true); setAttribute(Qt::WA_Hover); setCursor(Qt::PointingHandCursor); setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed); }
+    NavButton(const QString& iconName, const QString& text) : QPushButton(text), m_icon(iconName) { setCheckable(true); setAttribute(Qt::WA_Hover); setCursor(Qt::PointingHandCursor); setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed); }
+    void stretch(bool wide){ setFixedSize(wide ? QSize(176,44) : QSize(76,72)); }
     void setNote(const QString& note, bool dot = false) { if (note == m_note && dot == m_dot) return; m_note = note; m_dot = dot; update(); }
-    QSize sizeHint() const override { return {120, m_sub ? 30 : 36}; }
-    QSize minimumSizeHint() const override { return {60, m_sub ? 30 : 36}; }
+    QSize sizeHint() const override { return {74, 70}; }
+    QSize minimumSizeHint() const override { return {74, 70}; }
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this); painter.setRenderHint(QPainter::Antialiasing); const bool on = isChecked(), over = underMouse() && isEnabled();
-        if (on || over) { painter.setPen(Qt::NoPen); painter.setBrush(on && !m_sub ? tk::mix(tk::rail, tk::hover, 0.6) : tk::mix(tk::rail, tk::hover, 0.3)); painter.drawRoundedRect(rect(), 6, 6); }
-        const QColor color = !isEnabled() ? tk::textOff : on || over ? tk::text : tk::text2;
-        if (!m_sub) paintIcon(painter, m_icon, QRectF(10, (height() - 16) / 2.0, 16, 16), color);
-        const auto noteFont = uiFont(12, QFont::DemiBold); const int noteWidth = m_note.isEmpty() ? 0 : QFontMetrics(noteFont).horizontalAdvance(m_note) + (m_dot ? 12 : 0);
-        const auto font = uiFont(13, m_sub ? QFont::Normal : QFont::DemiBold); painter.setFont(font); painter.setPen(color);
-        painter.drawText(QRectF(36, 0, width() - 36 - 10 - noteWidth - (noteWidth ? 8 : 0), height()), Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(font).elidedText(text(), Qt::ElideRight, width() - 46 - noteWidth - (noteWidth ? 8 : 0)));
-        if (m_note.isEmpty()) return;
-        painter.setFont(noteFont); painter.setPen(isEnabled() ? tk::text3 : tk::textOff); painter.drawText(QRectF(0, 0, width() - 10, height()), Qt::AlignVCenter | Qt::AlignRight, m_note);
-        if (m_dot) { painter.setPen(Qt::NoPen); painter.setBrush(tk::info); painter.drawEllipse(QRectF(width() - 10 - noteWidth, height() / 2.0 - 3, 6, 6)); }
+        const QColor color=on?tk::accent:over?tk::text:tk::text2;
+        if(on && !property("movingPill").toBool())motion::highlight(painter,QRectF(rect()).adjusted(1,1,-1,-1));
+        else if(over&&!on){painter.setBrush(tk::raised);painter.setPen(Qt::NoPen);painter.drawRoundedRect(rect().adjusted(1,1,-1,-1),18,18);}
+        if(width()>100) {
+            painter.setPen(on?tk::accent:color); painter.setFont(uiFont(14,on?QFont::DemiBold:QFont::Medium));
+            painter.drawText(rect().adjusted(42,0,-12,0),Qt::AlignVCenter|Qt::AlignLeft,text());
+            paintIcon(painter,m_icon,QRectF(13,13,18,18),on?tk::accent:color);
+            if (!m_note.isEmpty()) { painter.setPen(m_dot?tk::info:tk::text2); painter.setFont(uiFont(12)); painter.drawText(rect().adjusted(0,0,-10,0),Qt::AlignRight|Qt::AlignVCenter,m_note); }
+            return;
+        }
+        paintIcon(painter, m_icon, QRectF((width() - 23) / 2.0, 15, 23, 23), color);
+        painter.setFont(uiFont(12, QFont::DemiBold)); painter.setPen(color); painter.drawText(QRectF(0, 43, width(), 18), Qt::AlignCenter, text());
+        // Something under way behind this page: a dot beside its icon, the figure in its tip.
+        if (m_dot) { painter.setPen(Qt::NoPen); painter.setBrush(tk::info); painter.drawEllipse(QRectF(width() / 2.0 + 9, 8, 6, 6)); }
     }
 private:
-    QString m_icon, m_note; bool m_sub, m_dot = false;
+    QString m_icon, m_note; bool m_dot = false;
 };
 NavButton* nav(QWidget* widget) { return static_cast<NavButton*>(widget); }
+// The logo at the top of the side bar; a trial copy says what it is under it.
+class RailLogo final : public QWidget {
+public:
+    RailLogo() { setObjectName("studio-logo"); setFixedHeight(58); setToolTip(appName()); }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        if(width()>100) {
+            paintLogo(painter,QRectF(12,9,38,38)); painter.setPen(tk::text); painter.setFont(uiFont(19,QFont::Bold));
+            painter.drawText(59,25,"Clipsapp"); painter.setFont(uiFont(11,QFont::DemiBold)); painter.setPen(tk::accent);
+            painter.drawText(59,42,labBuild() ? QStringLiteral("LAB") : QStringLiteral(CLIPSAPP_VERSION)); return;
+        }
+        paintLogo(painter,QRectF((width()-42)/2.,1,42,42));
+    }
+};
 // A confirmation in the application's own clothes. The safe answer has the focus.
 int choose(QWidget* parent, const char* name, const QString& title, const QString& text, const QStringList& buttons, int primary, int safe) {
     ModalDialog dialog(parent, 440); dialog.setObjectName(name); dialog.setHeading(title, text, nullptr, false); dialog.body()->setContentsMargins(22, 4, 22, 12);
@@ -97,64 +140,171 @@ int choose(QWidget* parent, const char* name, const QString& title, const QStrin
 QString firstLine(const QString& text) { return text.section('\n', 0, 0).trimmed(); }
 }
 MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperation trashOperation)
-    : QMainWindow(parent), m_store(configDirectory), m_labels(QDir(configDirectory).filePath("library-tags.json")), m_config(AppConfig::defaults()), m_scan(new QFutureWatcher<LibraryScan>(this)), m_trash(new QFutureWatcher<ClipTrashResult>(this)), m_shareScan(new QFutureWatcher<LibraryScan>(this)), m_rename(new QFutureWatcher<ClipRename>(this)), m_trashOperation(std::move(trashOperation)) {
+    : QMainWindow(parent), m_store(configDirectory), m_labels(QDir(configDirectory).filePath("library-tags.json")), m_config(AppConfig::defaults()), m_scan(new QFutureWatcher<LibraryScan>(this)), m_trash(new QFutureWatcher<ClipTrashResult>(this)), m_shareScan(new QFutureWatcher<LibraryScan>(this)), m_rename(new QFutureWatcher<ClipRename>(this)), m_move(new QFutureWatcher<FileMoves>(this)), m_trashOperation(std::move(trashOperation)) {
     m_firstLaunch = !QFile::exists(m_store.filePath());
-    m_store.load(m_config, m_loadError); m_saved = m_config;
+    m_store.load(m_config, m_loadError); m_saved = m_config; m_gameIcons.clear();declareGames(m_saved.replayGames);
     // The theme first: what is built next is drawn in its colors.
     applyColors(themeFromSettings(m_config.theme));
     QString labelsError; m_labels.load(labelsError);
     m_replay = new ReplayEngine(this); m_globalHotkey = new GlobalHotkey(this); m_batch = new DiscordBatch(this); m_compress = new CompressBatch(this, m_trashOperation); m_cache = new ThumbnailCache(this);
-    m_shotHotkey = new GlobalHotkey(this, 0x4c44); m_recordHotkey = new GlobalHotkey(this, 0x4c45); m_shotTask = new QFutureWatcher<QString>(this); m_imageScan = new QFutureWatcher<LibraryScan>(this);
+    m_regionHotkey = new GlobalHotkey(this, 0x4c47);
+    m_shotHotkey = new GlobalHotkey(this, 0x4c44); m_recordHotkey = new GlobalHotkey(this, 0x4c45); m_markHotkey = new GlobalHotkey(this, 0x4c46); m_shotTask = new QFutureWatcher<QString>(this); m_imageScan = new QFutureWatcher<LibraryScan>(this);
     // What was read of each clip is kept beside the settings: the next launch shows it without reading the clips again.
-    m_configDirectory = configDirectory; m_cache->setStorage(QDir(configDirectory).filePath(QStringLiteral("cache/thumbnails")));
+    // The previews are shown large: they are read larger, and kept apart from the small ones.
+    m_cache->setPreviewSize({320, 180}, 40960); m_cache->setBackground(true);
+    m_configDirectory = configDirectory; m_cache->setStorage(QDir(configDirectory).filePath(QStringLiteral("cache/previews")));
+    // The small previews of the versions before 0.9 are read no more.
+    if (QDir small(QDir(configDirectory).filePath(QStringLiteral("cache/thumbnails"))); small.exists()) small.removeRecursively();
     m_folderWatch = new FolderWatcher(this); m_folderSettle = new QTimer(this); m_folderSettle->setSingleShot(true); m_folderSettle->setInterval(600);
     m_autoWatch = new QTimer(this); m_autoWatch->setInterval(3000);
     m_updates = new UpdateService(QStringLiteral(CLIPSAPP_VERSION), QCoreApplication::applicationDirPath(), this);
-    setWindowTitle(QStringLiteral("Clipsapp[*]")); resize(1220, 820); setMinimumSize(980, 650); setWindowIcon(appIcon());
-    m_tray = new QSystemTrayIcon(windowIcon(), this); m_tray->setToolTip("Clipsapp");
+    setWindowTitle(appName() + QStringLiteral("[*]")); resize(1440, 900); setMinimumSize(980, 650); setWindowIcon(appIcon());
+    buildTray();
+
+    auto* root = new QWidget; setCentralWidget(root); auto* vertical = new QVBoxLayout(root); vertical->setContentsMargins(0, 0, 0, 0); vertical->setSpacing(0);
+    m_strip = new ReplayStrip; auto* rail = buildRail();
+    m_pages = new QStackedWidget; m_library = new LibraryPage(m_cache); m_compressor = new CompressorPage(m_cache, m_compress); m_settings = new SettingsPage(m_config, m_store.filePath()); m_editor = new ClipEditor; m_onboarding = new OnboardingPage(m_config);
+    m_shots = new LibraryPage(m_cache, LibraryPage::Screenshots); m_shotEditor = new ScreenshotEditor;
+    m_strip->attachSearch(m_library->searchBox(),m_shots->searchBox());
+    m_library->hasDraft=[this](const QString& file){return m_editor->hasDraft(file);};
+    m_library->signets=[this](const QString& file){
+        if(!m_marks.contains(file))return QString();
+        return QStringLiteral("Signet ")+m_markLabels.value(file).values().join(' ');
+    };
+    for(auto* page:{m_library,m_shots})page->gameIcon=[this](const QString& game){
+        if(!m_gameIcons.contains(game)){
+            QIcon found;
+            const auto key=game.toLower().simplified();
+            static const QHash<QString,QString> artwork{
+                {"arc raiders","arc.png"},{"fortnite","fortnite.png"},{"dead by daylight","dbd.png"},
+                {"ea sports fc 27","fc27.png"},{"ark survival ascended","ark.jpg"},{"ark: survival ascended","ark.jpg"}};
+            if(artwork.contains(key))found=QIcon(":/games/"+artwork.value(key));
+            for(const auto& exe:m_saved.replayGames)if(gameNameFromApplication(exe,{}).compare(game,Qt::CaseInsensitive)==0&&QFileInfo::exists(exe)){
+                found=QFileIconProvider().icon(QFileInfo(exe));break;
+            }
+            m_gameIcons.insert(game,found);
+        }
+        return m_gameIcons.value(game);
+    };
+    auto* themes=new QShortcut(QKeySequence("Alt+T"),this);
+    connect(themes,&QShortcut::activated,this,[this]{
+        if(m_pages->currentWidget()==m_settings && m_settings->currentTab()==2){setPage(Library);return;}
+        if(m_pages->currentWidget()==m_editor||m_pages->currentWidget()==m_shotEditor||m_pages->currentWidget()==m_onboarding)return;
+        setPage(Settings);m_settings->showTab(2);
+    });
+    for (auto* page : std::initializer_list<QWidget*>{m_library, m_compressor, m_settings, m_editor, m_onboarding, m_shots, m_shotEditor}) m_pages->addWidget(page);
+    m_journal=new JournalPage;m_pages->addWidget(m_journal);
+    connect(m_journal,&JournalPage::navigate,this,[this](int dest){
+        if(dest<0){setPage(m_previousPage);return;}
+        if(dest==3||dest==7||dest==27){
+            auto path=m_library->selectedPaths().value(0);
+            if(path.isEmpty()&&!m_clips.isEmpty())path=m_clips.first().path;
+            if(path.isEmpty()){setPage(Library);m_toasts->show(ToastHost::Info,"Aucun clip à ouvrir","Sélectionnez un clip pour découvrir le montage.");return;}
+            openClip(path);
+            if(dest!=3 && m_pages->currentWidget()==m_editor)m_editor->findChild<Segmented*>("editor-tabs")->setCurrentIndex(dest==27?4:2);
+            return;
+        }
+        if(dest==6||dest==8||dest==10){setPage(Settings);m_settings->showTab(dest==8?3:dest==10?4:0);return;}
+        setPage(dest==2?Screenshots:dest==5?Compressor:Library);
+    });
+    auto* horizontal = new QHBoxLayout; horizontal->setSpacing(0); horizontal->addWidget(rail);
+    // The side bar runs the whole height of the window; the strip and the pages stand beside it.
+    auto* column = new QVBoxLayout; column->setSpacing(0); column->addWidget(m_strip); column->addWidget(m_pages, 1); horizontal->addLayout(column, 1);
+    m_library->setGridView(m_config.clipsView != QLatin1String("list")); m_shots->setGridView(m_config.screenshotsView != QLatin1String("list"));
+    connect(m_library, &LibraryPage::filterChosen, this, [this](int filter, const QString& game) { m_libraryFilter = filter; m_libraryGame = game; updateNav(); });
+    connect(m_shots, &LibraryPage::filterChosen, this, [this](int filter, const QString& game) { m_shotFilter = filter; m_shotGame = game; updateNav(); });
+    // Chosen in the page, kept at once, as the weight of the export is.
+    const auto keepViews = [this] {
+        m_config.clipsView = m_saved.clipsView = m_library->gridView() ? QStringLiteral("grid") : QStringLiteral("list"); m_config.screenshotsView = m_saved.screenshotsView = m_shots->gridView() ? QStringLiteral("grid") : QStringLiteral("list");
+        QString error; if (m_loadError.isEmpty() && !m_store.save(m_saved, error)) m_toasts->show(ToastHost::Warn, QStringLiteral("Choix non enregistré"), error);
+    };
+    connect(m_library, &LibraryPage::viewChosen, this, keepViews); connect(m_shots, &LibraryPage::viewChosen, this, keepViews);
+    vertical->addLayout(horizontal, 1);
+    m_toasts = new ToastHost(m_pages);
+    // The window opens tall enough for the usual layout of the editor, as far as the screen allows, in the middle of it.
+    if (const auto* place = QGuiApplication::primaryScreen()) {
+        const QRect room = place->availableGeometry(); constexpr int titleBar = 40;
+        resize(std::min(width(), room.width()), std::clamp(m_strip->height() + m_editor->roomyHeight(), minimumHeight(), std::max(minimumHeight(), room.height() - titleBar)));
+        move(room.x() + (room.width() - width()) / 2, room.y() + std::max(0, (room.height() - height() - titleBar) / 2));
+    }
+
+    connectReplay();
+    connectLibrary();
+    connectScreenshots();
+    connectCompressor();
+    connectSettings();
+    connectUpdates();
+    connectEditor();
+    connectOnboarding();
+    connectFileTasks();
+    watchLibraryFolder();
+    connect(m_autoWatch, &QTimer::timeout, this, [this] { autoReplayTick(); });
+
+    m_settings->refreshCatalog();
+#ifdef Q_OS_WIN
+    // Screens were once named by their device, which Windows may give to another screen after a sleep:
+    // each profile now names its screen itself, written as such at once.
+    bool stable = false;
+    for (auto* config : {&m_config, &m_saved}) for (auto& kept : config->profiles) {
+        const auto target = stableMonitorTarget(kept.video.targetId); if (target == kept.video.targetId) continue;
+        kept.video.targetId = target; stable = true;
+        for (const auto& candidate : m_settings->catalog().videoTargets) if (candidate.id == target) kept.video.targetLabel = candidate.label;
+    }
+    if (stable && m_loadError.isEmpty()) { QString error; if (m_store.save(m_saved, error)) qInfo("Écrans : profils mis à jour vers l'identifiant stable des écrans."); }
+#endif
+    m_settings->load(); m_settings->setSaved(m_saved); m_onboarding->setCatalog(m_settings->catalog()); spreadMix();
+    // The first launch proposes the main screen; the user keeps it or chooses another, and the settings then hold that choice.
+    if (m_firstLaunch) m_onboarding->proposeMainScreen();
+    setPage(m_firstLaunch ? Onboarding : Library);
+    if (!m_loadError.isEmpty()) m_toasts->show(ToastHost::Warn, QStringLiteral("Réglages illisibles"), QStringLiteral("Les réglages par défaut sont affichés. Le fichier d'origine sera conservé à côté du nouveau."));
+    if (!labelsError.isEmpty()) m_toasts->show(ToastHost::Warn, QStringLiteral("Classement illisible"), labelsError);
+    m_library->setLoading(true); m_shots->setLoading(true); refreshLibrary(); refreshOldCopies(); refreshScreenshots(); updateCapture();
+}
+void MainWindow::buildTray() {
+    m_tray = new QSystemTrayIcon(windowIcon(), this); m_tray->setToolTip(appName());
     // A click brings the window back; the menu of the right button acts on the replay without it.
     connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) { if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) surface(); });
     connect(m_tray, &QSystemTrayIcon::messageClicked, this, [this] { surface(); });
     auto* trayMenu = new QMenu(this); trayMenu->setObjectName("tray-menu");
-    connect(trayMenu->addAction(QStringLiteral("Ouvrir Clipsapp")), &QAction::triggered, this, [this] { surface(); });
+    connect(trayMenu->addAction(QStringLiteral("Ouvrir %1").arg(appName())), &QAction::triggered, this, [this] { surface(); });
     trayMenu->addSeparator();
     m_traySave = trayMenu->addAction(QStringLiteral("Sauvegarder le clip")); connect(m_traySave, &QAction::triggered, this, [this] { saveReplay(); });
+    connect(trayMenu->addAction(QStringLiteral("Capturer une zone")), &QAction::triggered, this, [this] {
+        QTimer::singleShot(180, this, &MainWindow::captureRegion);
+    });
     connect(trayMenu->addAction(QStringLiteral("Prendre un screenshot")), &QAction::triggered, this, [this] { takeScreenshot(); });
     m_trayRecord = trayMenu->addAction(QString()); connect(m_trayRecord, &QAction::triggered, this, [this] { toggleRecording(); });
     m_trayToggle = trayMenu->addAction(QString()); connect(m_trayToggle, &QAction::triggered, this, [this] { toggleCapture(); });
     trayMenu->addSeparator();
-    connect(trayMenu->addAction(QStringLiteral("Quitter Clipsapp")), &QAction::triggered, this, [this] { quit(); });
+    connect(trayMenu->addAction(QStringLiteral("Quitter %1").arg(appName())), &QAction::triggered, this, [this] { quit(); });
     m_tray->setContextMenu(trayMenu); refreshIcons(true);
-
-    auto* root = new QWidget; setCentralWidget(root); auto* vertical = new QVBoxLayout(root); vertical->setContentsMargins(0, 0, 0, 0); vertical->setSpacing(0);
-    m_strip = new ReplayStrip; vertical->addWidget(m_strip);
-    auto* horizontal = new QHBoxLayout; horizontal->setSpacing(0); horizontal->addWidget(buildRail());
-    m_pages = new QStackedWidget; m_library = new LibraryPage(m_cache); m_compressor = new CompressorPage(m_cache, m_compress); m_settings = new SettingsPage(m_config, m_store.filePath()); m_editor = new ClipEditor; m_onboarding = new OnboardingPage(m_config);
-    m_shots = new LibraryPage(m_cache, LibraryPage::Screenshots); m_shotEditor = new ScreenshotEditor;
-    for (auto* page : std::initializer_list<QWidget*>{m_library, m_compressor, m_settings, m_editor, m_onboarding, m_shots, m_shotEditor}) m_pages->addWidget(page);
-    horizontal->addWidget(m_pages, 1); vertical->addLayout(horizontal, 1);
-    m_toasts = new ToastHost(m_pages);
-
-    // Replay strip
+}
+void MainWindow::connectReplay() {
     connect(m_strip, &ReplayStrip::startRequested, this, [this] { startCapture(); });
     connect(m_strip, &ReplayStrip::stopRequested, this, [this] { stopCapture(); });
     connect(m_strip, &ReplayStrip::saveRequested, this, [this] { saveReplay(); });
     connect(m_strip, &ReplayStrip::recordRequested, this, [this] { toggleRecording(); });
     connect(m_recordHotkey, &GlobalHotkey::activated, this, [this] { toggleRecording(); });
+    connect(m_markHotkey, &GlobalHotkey::activated, this, [this] { noteMark(); });
     // The game usually has the screen: a sound and the notification of the system say what happened.
     connect(m_replay, &ReplayEngine::recordingStarted, this, [this](const QString& path) {
+        m_writingRecording = QDir::cleanPath(path);
+        m_recordStartedAt = QDateTime::currentMSecsSinceEpoch(); m_recordStopAskedAt = 0;
         if (m_saved.recordSound) playClipSavedSound(m_saved.recordSoundId, m_saved.recordSoundVolume);
         const auto key = shortcutText(m_saved.recordHotkey);
         // Without a shortcut, the button of the bar stops it.
         const auto stop = key.isEmpty() ? QStringLiteral("Le bouton de la barre du haut l'arrête.") : QStringLiteral("%1 l'arrête.").arg(key);
-        if (m_config.clipSavedNotification && QSystemTrayIcon::isSystemTrayAvailable() && !isActiveWindow()) { m_tray->show(); m_tray->showMessage(QStringLiteral("Enregistrement démarré"), stop, QSystemTrayIcon::NoIcon, 3000); }
+        notifyCapture(QStringLiteral("Enregistrement démarré"), stop);
         m_toasts->show(ToastHost::Info, QStringLiteral("Enregistrement démarré"), QStringLiteral("%1 · %2").arg(QFileInfo(path).completeBaseName(), stop));
     });
     connect(m_replay, &ReplayEngine::recorded, this, [this](const QString& path, double seconds, bool kept, const QString& error) {
+        m_writingRecording.clear();
         if (!kept) { m_toasts->show(ToastHost::Warn, QStringLiteral("Enregistrement non gardé"), error + QStringLiteral(".")); return; }
+        // It ended when it was asked to; stopped by something else, it started about a second before it was asked.
+        { const qint64 length = qRound64(seconds * 1000), end = m_recordStopAskedAt > m_recordStartedAt ? m_recordStopAskedAt : m_recordStartedAt - 1000 + length; keepMarks(path, end - length, end); }
         m_fresh.insert(path); refreshLibrary();
-        if (m_saved.recordSound) playClipSavedSound(m_saved.recordSoundId, m_saved.recordSoundVolume, 2);
-        if (m_config.clipSavedNotification && QSystemTrayIcon::isSystemTrayAvailable() && !isActiveWindow()) { m_tray->show(); m_tray->showMessage(QStringLiteral("Enregistrement sauvegardé"), QFileInfo(path).completeBaseName(), QSystemTrayIcon::NoIcon, 4000); }
+        if (m_saved.stopSound) playClipSavedSound(m_saved.stopSoundId, m_saved.stopSoundVolume);
+        notifyCapture(QStringLiteral("Enregistrement sauvegardé"), QFileInfo(path).completeBaseName());
         const int total = qRound(seconds); const auto length = total >= 3600 ? QStringLiteral("%1 h %2 min").arg(total / 3600).arg(total / 60 % 60, 2, 10, QLatin1Char('0')) : total >= 60 ? QStringLiteral("%1 min %2 s").arg(total / 60).arg(total % 60, 2, 10, QLatin1Char('0')) : QStringLiteral("%1 s").arg(total);
         const auto detail = QStringLiteral("%1 · %2 · %3").arg(QFileInfo(path).completeBaseName(), length, formatBytes(QFileInfo(path).size()));
         const QList<ToastAction> actions{{QStringLiteral("Lire"), [this, path] { viewClips({path}, 0); }}, {QStringLiteral("Afficher dans le dossier"), [this, path] { revealFile(path); }}};
@@ -163,7 +313,7 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
     });
     connect(m_replay, &ReplayEngine::recordingFailed, this, [this](const QString& error) { m_toasts->show(ToastHost::Error, QStringLiteral("L'enregistrement n'a pas démarré"), error); });
     connect(m_replay, &ReplayEngine::replayFailed, this, [this](const QString& error) {
-        m_toasts->show(ToastHost::Error, QStringLiteral("Le replay n'a pas démarré"), error, {{QStringLiteral("Voir les réglages"), [this] { m_settings->showTab(0); setPage(Settings); }}}); updateCapture();
+        m_toasts->show(ToastHost::Error, QStringLiteral("Replay indisponible"), error, {{QStringLiteral("Voir les réglages"), [this] { m_settings->showTab(0); setPage(Settings); }}}); updateCapture();
     });
     connect(m_strip, &ReplayStrip::fullScreenRequested, this, [this] { captureWholeScreen(); });
     connect(m_strip, &ReplayStrip::settingsRequested, this, [this] { m_settings->showTab(0); setPage(Settings); });
@@ -175,12 +325,51 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
         else m_toasts->show(ToastHost::Error, QStringLiteral("Le clip n'a pas pu être sauvegardé"), error);
     });
     connect(m_replay, &ReplayEngine::saved, this, [this](const QString& path, double seconds) {
-        m_fresh.insert(path); savedFeedback(path); refreshLibrary();
+        keepMarks(path, m_saveAskedAt - qRound64(seconds * 1000), m_saveAskedAt);
+        m_strip->saved(); m_fresh.insert(path); savedFeedback(path); refreshLibrary();
         m_toasts->show(ToastHost::Ok, QStringLiteral("Clip sauvegardé"), QStringLiteral("%1 · %2 s · %3").arg(QFileInfo(path).completeBaseName()).arg(qRound(seconds)).arg(formatBytes(QFileInfo(path).size())),
             {{QStringLiteral("Ouvrir dans l'éditeur"), [this, path] { openClip(path); }}, {QStringLiteral("Compresser pour Discord"), [this, path] { openCompressor({path}, CompressorDialog::Discord); }}});
     });
-
-    // Library
+}
+void MainWindow::connectLibrary() {
+    auto* review=m_library->review();
+    review->mix=[this](const QString& file){return mixForClip(file);};
+    connect(review,&ReviewPane::bookmarksRequested,this,[this,review] {
+        const auto file=review->path();
+        if(file.isEmpty())return;
+        openClip(file);
+        if(m_pages->currentWidget()==m_editor && m_editor->clipPath()==file)
+            m_editor->findChild<Segmented*>("editor-tabs")->setCurrentIndex(4);
+    });
+    for(auto* page:{m_library,m_shots}) {
+        connect(page,&LibraryPage::notice,this,[this](QString title,QString detail){m_toasts->show(ToastHost::Info,title,detail);});
+        page->isProtected=[this](const QString& path){return m_protected.contains(path);};
+        connect(page,&LibraryPage::undoTrashRequested,this,[this] {
+            if(m_pendingTrash)m_pendingTrash->close();
+        });
+        connect(page,&LibraryPage::protectionRequested,this,[this,page](const QStringList& paths){
+            if(paths.isEmpty()||filesBusy()||m_compress->busy())return;
+            const auto before=m_protected;
+            const bool lock=!std::all_of(paths.begin(),paths.end(),page->isProtected);
+            for(const auto& path:paths){if(lock)m_protected.insert(path);else m_protected.remove(path);}
+            if(!saveMarks()){
+                m_protected=before;
+                m_toasts->show(ToastHost::Error,"Protection non enregistrée","Vérifiez le dossier de réglages.");
+                return;
+            }
+            page->updateProtection();
+            m_toasts->show(ToastHost::Info,lock?"Protection activée":"Protection retirée",
+                lock?QStringLiteral("Clipsapp conservera les originaux de cette sélection."):QString(),{},"lock");
+        });
+    }
+    review->marks=[this](const QString& file){return m_marks.value(file);};
+    review->volume=[this]{return m_saved.playbackVolume;};
+    connect(review,&ReviewPane::shareRequested,this,[this,review](const QString& path){
+        if(review->ready() && review->path()==path) openCompressor({path},CompressorDialog::Discord,false,false,true);
+    });
+    connect(m_shots,&LibraryPage::captureRequested,this,[this](bool region){
+        if(region) captureRegion(); else takeScreenshot();
+    });
     connect(m_library, &LibraryPage::openRequested, this, &MainWindow::openClip);
     connect(m_library, &LibraryPage::viewRequested, this, [this](const QStringList& playlist, int index) { viewClips(playlist, index); });
     connect(m_editor, &ClipEditor::fullScreenRequested, this, [this] { viewClips({m_editor->clipPath()}, 0, true); });
@@ -206,7 +395,8 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
         connect(list, &ClipListView::fileDragUnavailable, this, [this] { m_toasts->show(ToastHost::Warn, QStringLiteral("Fichiers introuvables"), QStringLiteral("La sélection n'existe plus sur le disque. La liste est actualisée.")); refreshLibrary(); refreshScreenshots(); });
     }
     connect(m_library, &LibraryPage::selectionBarVisible, this, [this](bool visible) { if (m_pages->currentWidget() == m_library) m_toasts->setBottomInset(visible ? 88 : 20); });
-
+}
+void MainWindow::connectScreenshots() {
     // Screenshots: the same list and the same marks as the clips, and an editor of their own.
     connect(m_shots, &LibraryPage::openRequested, this, &MainWindow::openScreenshot);
     connect(m_shots, &LibraryPage::viewRequested, this, &MainWindow::viewImages);
@@ -233,6 +423,22 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
         m_freshShots.insert(path); refreshScreenshots();
     });
     connect(m_editor, &ClipEditor::screenshotRequested, this, &MainWindow::screenshotFromClip);
+    connect(m_editor, &ClipEditor::revealRequested, this, &MainWindow::revealFile);
+    connect(m_editor, &ClipEditor::marksChanged, this, [this](const QString& path, const QList<qint64>& marks) { if (marks.isEmpty()){m_marks.remove(path);m_markLabels.remove(path);}else{m_marks.insert(path,marks);m_markLabels[path]=m_editor->markLabels();} saveMarks(); });
+    // The edits not yet exported and the bookmarks of the clips are kept beside the settings.
+    setDenoiseFolder(QDir(m_configDirectory).filePath(QStringLiteral("cache/denoise"))); m_editor->setDraftsFile(QDir(m_configDirectory).filePath(QStringLiteral("editor-drafts.json"))); loadMarks();
+    connect(m_settings->gamepad(), &Gamepad::screenshotRequested, this, [this] {
+        if (m_shortcutsArmed) takeScreenshot(true);
+    });
+    connect(m_settings->gamepad(), &Gamepad::saveRequested, this, [this] {
+        if (m_shortcutsArmed && m_replay->replaying() && !m_replay->exporting()) saveReplay();
+    });
+    connect(m_regionHotkey, &GlobalHotkey::activated, this, [this] {
+        for (auto* focus=QApplication::focusWidget(); focus; focus=focus->parentWidget())
+            if (qobject_cast<QKeySequenceEdit*>(focus)) return;
+        captureRegion();
+    }, Qt::QueuedConnection);
+    connect(m_settings, &SettingsPage::retryRegion, this, &MainWindow::bindRegionHotkey);
     connect(m_shotHotkey, &GlobalHotkey::activated, this, [this] { takeScreenshot(); });
     connect(m_shotTask, &QFutureWatcher<QString>::finished, this, [this] { screenshotDone(); });
     connect(m_imageScan, &QFutureWatcher<LibraryScan>::finished, this, [this] {
@@ -242,13 +448,21 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
         const auto same = [](const ClipEntry& left, const ClipEntry& right) { return left.path == right.path && left.size == right.size && left.modified == right.modified && left.game == right.game; };
         const bool unchanged = m_imagesScanned && result.clips.size() == m_images.size() && std::equal(result.clips.cbegin(), result.clips.cend(), m_images.cbegin(), same);
         m_images = result.clips; m_imagesScanned = true; m_shots->setLoading(false);
-        if (!unchanged) rebuildScreenshots();
+        if (!unchanged || !m_selectShotsAfterScan.isEmpty()) rebuildScreenshots();
+        if (!m_selectShotsAfterScan.isEmpty()) {
+            if (m_selectShotsAfterScan.size()==1 && m_freshShots.contains(m_selectShotsAfterScan.first()))
+                m_shots->revealFile(m_selectShotsAfterScan.first());
+            else m_shots->select(m_selectShotsAfterScan);
+            m_selectShotsAfterScan.clear();
+        }
+        fileClassifiedClips();
     });
-    // Compressor
+}
+void MainWindow::connectCompressor() {
     connect(m_compressor, &CompressorPage::compressRequested, this, [this](const QStringList& paths, int goal) { openCompressor(paths, goal == CompressorPage::Discord ? CompressorDialog::Discord : CompressorDialog::Space); });
     connect(m_compressor, &CompressorPage::libraryRequested, this, [this] { QStringList paths; for (const auto& clip : m_clips) paths.append(clip.path); openCompressor(paths, CompressorDialog::Space, false, true); });
     connect(m_compressor, &CompressorPage::batchRequested, this, [this] { openCompressor({}, CompressorDialog::Space); });
-    connect(m_compressor, &CompressorPage::openOldCopiesRequested, this, [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(QDir(m_config.libraryPath).filePath("Partage Discord"))); });
+    connect(m_compressor, &CompressorPage::openOldCopiesRequested, this, [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(QDir(m_saved.libraryPath).filePath("Partage Discord"))); });
     connect(m_compressor, &CompressorPage::deleteOldCopiesRequested, this, [this] { deleteClips(m_oldCopies); });
     connect(m_compressor, &CompressorPage::selectionBarVisible, this, [this](bool visible) { if (m_pages->currentWidget() == m_compressor) m_toasts->setBottomInset(visible ? 88 : 20); });
     connect(m_compressor, &CompressorPage::limitChosen, this, [this](qint64 bytes) {
@@ -261,16 +475,16 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
     connect(m_compress, &CompressBatch::changed, this, [this] {
         updateNav();
         // The previews stop reading while an original is replaced, and start again once it is done.
-        if (m_cacheHeldForCompress && !m_compress->replacing()) { m_cacheHeldForCompress = false; if (!m_trash->isRunning() && !m_rename->isRunning()) m_cache->setActive(true); }
+        if (m_cacheHeldForCompress && !m_compress->replacing()) { m_cacheHeldForCompress = false; if (!filesBusy()) m_cache->setActive(true); }
     });
     // Whatever reads an original lets go of it before it is replaced; the editor opens again on the new file.
     m_compress->setRelease([this](const QString& path) {
         if (m_editor->clipPath() == path) { m_reopenAfterCompress = m_pages->currentWidget() == m_editor ? path : QString(); m_editor->suspend(); }
         if (m_viewer && m_viewer->currentPath() == path) m_viewer->finish();
-        m_cacheHeldForCompress = true; m_cache->setActive(false);
+        m_cacheHeldForCompress = true; m_library->releasePreview(); m_cache->setActive(false);
     });
     connect(m_compress, &CompressBatch::replaced, this, [this](const QString& path, const QString& original) {
-        QString error; if (QFileInfo(path).absoluteFilePath().compare(QFileInfo(original).absoluteFilePath(), Qt::CaseInsensitive) != 0) { m_labels.moveClip(original, path, error); m_editor->moveClip(original, path); }
+        QString error; if (QFileInfo(path).absoluteFilePath().compare(QFileInfo(original).absoluteFilePath(), Qt::CaseInsensitive) != 0) { m_labels.moveClip(original, path, error); m_editor->moveClip(original, path); if (m_marks.contains(original)) { m_marks.insert(path, m_marks.take(original)); if(m_markLabels.contains(original))m_markLabels.insert(path,m_markLabels.take(original)); saveMarks(); } }
         refreshLibrary();
         if (std::exchange(m_reopenAfterCompress, QString()) == original && m_pages->currentWidget() == m_editor) openClip(path);
     });
@@ -302,20 +516,37 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
         m_editor->noteHighQualityExport(original, edit); refreshLibrary();
         if (m_editor->clipPath() == original && !m_editor->clipInfo().mixed) learnMix(editLevels(edit), gameOf(original));
     });
-
-    // Settings
+}
+void MainWindow::connectSettings() {
     connect(m_settings, &SettingsPage::edited, this, [this] { setWindowModified(dirty()); updateCapture(); });
     connect(m_settings, &SettingsPage::saveRequested, this, [this] { saveConfig(); });
     connect(m_settings, &SettingsPage::revertRequested, this, [this] { revertConfig(); });
     // The settings wait for the whole capture: the replay and a recording stop together.
     connect(m_settings, &SettingsPage::themePreviewed, this, [this] { refreshIcons(false); });
     connect(m_settings, &SettingsPage::stopReplayRequested, this, [this] { m_restartPending = false; m_auto.stoppedByUser(); m_replay->stop(); });
+    connect(m_settings,&SettingsPage::journalRequested,this,&MainWindow::showChangelog);
+    connect(m_settings,&SettingsPage::storageRequested,this,[this]{setPage(Compressor);});
     connect(m_settings, &SettingsPage::copyDiagnosticRequested, this, [this] { copyDiagnostic(); });
+    if (auto* history = m_replay->history()) {
+        connect(m_settings, &SettingsPage::exportHistoryRequested, history, [history] {
+            history->exportTo(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
+        });
+        connect(history, &History::writeFailed, this, [this] {
+            m_toasts->show(ToastHost::Warn, QStringLiteral("Historique de performance incomplet"),
+                QStringLiteral("Impossible d’écrire les mesures. Vérifiez l’espace disponible dans le dossier des réglages."));
+        });
+        connect(history, &History::exported, this, [this](const QString& path, const QString& error) {
+            if (path.isEmpty()) { m_toasts->show(ToastHost::Error, QStringLiteral("Export impossible"), error); return; }
+            m_toasts->show(error.isEmpty() ? ToastHost::Ok : ToastHost::Warn, QStringLiteral("Historique exporté dans Téléchargements"),
+                QFileInfo(path).fileName() + (error.isEmpty() ? QString() : " · " + error),
+                {{QStringLiteral("Ouvrir le dossier"), [path] { QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath())); }}});
+        });
+    }
     connect(m_settings, &SettingsPage::chooseFolderRequested, this, [this] { chooseLibraryFolder(); });
     connect(m_settings, &SettingsPage::openSettingsFolderRequested, this, [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(m_store.filePath()).absolutePath())); });
     connect(m_settings, &SettingsPage::notice, this, [this](const QString& title, const QString& text) { m_toasts->show(ToastHost::Ok, title, text); });
-
-    // Updates
+}
+void MainWindow::connectUpdates() {
     connect(m_settings, &SettingsPage::checkUpdatesRequested, this, [this] { m_updates->check(true); });
     connect(m_updates, &UpdateService::changed, this, [this] { refreshUpdateButton(); });
     connect(m_updates, &UpdateService::available, this, [this](bool manual) {
@@ -328,15 +559,24 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
     // The application often stays open for days beside the games: it looks again four times a day.
     auto* again = new QTimer(this); again->setInterval(6 * 60 * 60 * 1000); again->start();
     connect(again, &QTimer::timeout, this, [this] { if (m_saved.checkUpdates) m_updates->check(); });
-
-    // Editor
+}
+void MainWindow::connectEditor() {
     connect(m_editor, &ClipEditor::backRequested, this, [this] { setPage(Library); });
+    connect(m_editor,&ClipEditor::directDiscord,this,[this]{
+        if(m_editor->ready()){m_editor->pausePlayback(); openCompressor({m_editor->clipPath()},CompressorDialog::Discord,true);}
+    });
     connect(m_editor, &ClipEditor::discordRequested, this, [this](const ClipInfo&, const ClipEdit&) { openCompressor({m_editor->clipPath()}, CompressorDialog::Choose, true); });
     connect(m_editor, &ClipEditor::exported, this, [this](const QString& path, const QString& original) {
         const auto game = m_labels.gameFor(original, {}); QString error;
         if (!game.isEmpty() && !m_labels.setGame(path, game, error)) m_toasts->show(ToastHost::Warn, QStringLiteral("Classement non repris"), error);
         m_fresh.insert(path); refreshLibrary();
         if (m_editor->clipPath() == original && !m_editor->clipInfo().mixed) learnMix(editLevels(m_editor->exportedEdit()), gameOf(original));
+    });
+    // Chosen in the editor, kept at once: the settings page has nothing to say about it.
+    connect(m_editor, &ClipEditor::lightenChosen, this, [this](bool on) {
+        if (on == m_saved.editorLighten) return;
+        m_config.editorLighten = m_saved.editorLighten = on;
+        QString error; if (m_loadError.isEmpty() && !m_store.save(m_saved, error)) m_toasts->show(ToastHost::Warn, QStringLiteral("Choix non enregistré"), error);
     });
     connect(m_editor, &ClipEditor::mixChosen, this, [this](const TrackMix& mix) {
         // Kept for the game of the clip: the clips of other games keep theirs.
@@ -350,8 +590,8 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
     connect(m_editor, &ClipEditor::renameRequested, this, &MainWindow::renameClip);
     connect(m_editor, &ClipEditor::openRequested, this, &MainWindow::openClip);
     connect(m_editor, &ClipEditor::failed, this, [this](const QString& title, const QString& detail) { m_toasts->show(ToastHost::Error, title, detail); });
-
-    // Onboarding
+}
+void MainWindow::connectOnboarding() {
     // The welcome page writes its choices straight into the configuration; the settings form follows before it is read again.
     connect(m_onboarding, &OnboardingPage::chooseFolderRequested, this, [this] { m_settings->load(); chooseLibraryFolder(); m_onboarding->refresh(); });
     connect(m_onboarding, &OnboardingPage::finished, this, [this](bool start) {
@@ -359,11 +599,13 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
         m_firstLaunch = false; m_settings->load(); saveConfig(false); setPage(Library);
         if (start) startCapture();
     });
-
+}
+void MainWindow::connectFileTasks() {
     connect(m_trash, &QFutureWatcher<ClipTrashResult>::finished, this, [this] {
         const auto result = m_trash->result(); QString error;
         if (!result.removed.isEmpty()) {
             m_labels.forget(result.removed, error);
+            { bool marked = false; for (const auto& path : result.removed){marked |= m_marks.remove(path)>0;m_markLabels.remove(path);} if (marked) saveMarks(); }
             for (const auto& path : result.removed) { m_editor->forgetClip(path); m_fresh.remove(path); m_freshShots.remove(path); m_shotEditor->forgetImage(path); }
             // The screenshot shown is gone: back to the list.
             if (m_pages->currentWidget() == m_shotEditor && m_shotEditor->imagePath().isEmpty()) setPage(Screenshots);
@@ -379,11 +621,17 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
         const auto result = m_rename->result(); const auto from = m_renaming; m_renaming.clear(); m_cache->setActive(true); updateBusy();
         const auto reopen = m_reopenAfterRename; m_reopenAfterRename.clear();
         if (!result.error.isEmpty()) { m_toasts->show(ToastHost::Error, isImageFile(from) ? QStringLiteral("Le screenshot n'a pas été renommé") : QStringLiteral("Le clip n'a pas été renommé"), result.error); if (!reopen.isEmpty()) openClip(from); return; }
+        if(m_protected.remove(from)){m_protected.insert(result.path);saveMarks();}
+        if (m_marks.contains(from)) { m_marks.insert(result.path, m_marks.take(from)); if(m_markLabels.contains(from))m_markLabels.insert(result.path,m_markLabels.take(from)); saveMarks(); }
         QString error; m_labels.moveClip(from, result.path, error); m_editor->moveClip(from, result.path); m_shotEditor->moveImage(from, result.path);
         if (m_fresh.remove(from)) m_fresh.insert(result.path);
         if (m_freshShots.remove(from)) m_freshShots.insert(result.path);
         m_selectAfterScan = {result.path}; refreshLibrary(); refreshOldCopies(); refreshScreenshots();
         if (!reopen.isEmpty()) openClip(result.path);
+    });
+    connect(m_move, &QFutureWatcher<FileMoves>::finished, this, [this] {
+        const auto result = m_move->result(); m_cache->setActive(true); updateBusy();
+        finishFiling(std::exchange(m_filing, {}), result, std::exchange(m_filingAutomatic, false));
     });
     connect(m_shareScan, &QFutureWatcher<LibraryScan>::finished, this, [this] {
         if (m_shareRescanPending) { m_shareRescanPending = false; refreshOldCopies(); return; }
@@ -392,6 +640,9 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
     });
     connect(m_scan, &QFutureWatcher<LibraryScan>::finished, this, [this] {
         auto result = m_scan->result();
+        if (!m_writingRecording.isEmpty()) result.clips.removeIf([this](const auto& clip) {
+            return clip.path.compare(m_writingRecording, Qt::CaseInsensitive) == 0;
+        });
         if (m_rescanPending) { m_rescanPending = false; refreshLibrary(); return; }
         for (auto& clip : result.clips) clip.game = m_labels.gameFor(clip.path, clip.game);
         // The folder is read again on every change seen in it: a list that is still the same is left as it is.
@@ -401,10 +652,21 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
         m_library->setLoading(false); if (!unchanged || !m_selectAfterScan.isEmpty()) rebuildLibrary();
         if (!m_selectAfterScan.isEmpty()) { m_library->select(m_selectAfterScan); m_selectAfterScan.clear(); }
         if (!result.warning.isEmpty() && result.warning != m_scanWarning) m_toasts->show(ToastHost::Warn, QStringLiteral("Bibliothèque volumineuse"), result.warning);
-        m_scanWarning = result.warning;
+        m_scanWarning = result.warning; fileClassifiedClips();
     });
-    auto* find = new QShortcut(QKeySequence::Find, this); connect(find, &QShortcut::activated, this, [this] { if (m_pages->currentWidget() == m_library) m_library->focusSearch(); });
-
+    auto* find = new QShortcut(QKeySequence::Find, this);
+    connect(find, &QShortcut::activated, this, [this] {
+        auto* page=m_pages->currentWidget();
+        if(page==m_editor || page==m_shotEditor || page==m_onboarding)return;
+        if(page==m_shots){m_shots->focusSearch();return;}
+        if(page!=m_library)setPage(Library);
+        m_library->focusSearch();
+    });
+    connect(m_library->searchBox()->findChild<QLineEdit*>(),&QLineEdit::textEdited,this,[this] {
+        if(m_pages->currentWidget()==m_settings||m_pages->currentWidget()==m_compressor||m_pages->currentWidget()==m_journal)setPage(Library);
+    });
+}
+void MainWindow::watchLibraryFolder() {
     // A clip copied, renamed or deleted from the Explorer shows in the lists by itself. What changes
     // comes in bursts, a copy most of all: the lists are read again once it settles.
     connect(m_folderWatch, &FolderWatcher::changed, this, [this](const QStringList& paths) {
@@ -412,7 +674,8 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
         for (const auto& path : paths) {
             // A file that is neither a clip nor a picture, written under a temporary name for instance,
             // changes nothing in the lists. A folder, or what is already gone, may have held some.
-            const QFileInfo file(QDir(m_config.libraryPath).filePath(path)); const auto first = path.section('/', 0, 0);
+            const QFileInfo file(QDir(m_saved.libraryPath).filePath(path)); const auto first = path.section('/', 0, 0);
+            if (!m_writingRecording.isEmpty() && file.absoluteFilePath().compare(m_writingRecording, Qt::CaseInsensitive) == 0) continue;
             if (file.isFile() && !QStringList{"mp4", "mkv", "webm", "mov", "avi"}.contains(file.suffix().toLower()) && !isImageFile(path)) continue;
             if (first.compare(QStringLiteral("Partage Discord"), Qt::CaseInsensitive) == 0) sharing = true;
             else if (first.compare(QStringLiteral("Screenshots"), Qt::CaseInsensitive) == 0) shots = true;
@@ -425,111 +688,88 @@ MainWindow::MainWindow(QString configDirectory, QWidget* parent, ClipTrashOperat
         if (std::exchange(m_folderLibrary, false)) refreshLibrary();
         if (std::exchange(m_folderSharing, false)) refreshOldCopies();
         if (std::exchange(m_folderShots, false)) refreshScreenshots();
-    });    connect(m_autoWatch, &QTimer::timeout, this, [this] { autoReplayTick(); });
-
-    m_settings->refreshCatalog();
-#ifdef Q_OS_WIN
-    // Screens were once named by their device, which Windows may give to another screen after a sleep:
-    // each profile now names its screen itself, written as such at once.
-    bool stable = false;
-    for (auto* config : {&m_config, &m_saved}) for (auto& kept : config->profiles) {
-        const auto target = stableMonitorTarget(kept.video.targetId); if (target == kept.video.targetId) continue;
-        kept.video.targetId = target; stable = true;
-        for (const auto& candidate : m_settings->catalog().videoTargets) if (candidate.id == target) kept.video.targetLabel = candidate.label;
-    }
-    if (stable && m_loadError.isEmpty()) { QString error; if (m_store.save(m_saved, error)) qInfo("Écrans : profils mis à jour vers l'identifiant stable des écrans."); }
-#endif
-    m_settings->load(); m_settings->setSaved(m_saved); m_onboarding->setCatalog(m_settings->catalog()); spreadMix();
-    setPage(m_firstLaunch ? Onboarding : Library);
-    if (!m_loadError.isEmpty()) m_toasts->show(ToastHost::Warn, QStringLiteral("Réglages illisibles"), QStringLiteral("Les réglages par défaut sont affichés. Le fichier d'origine sera conservé à côté du nouveau."));
-    if (!labelsError.isEmpty()) m_toasts->show(ToastHost::Warn, QStringLiteral("Classement illisible"), labelsError);
-    m_library->setLoading(true); m_shots->setLoading(true); refreshLibrary(); refreshOldCopies(); refreshScreenshots(); updateCapture();
+    });
 }
 QWidget* MainWindow::buildRail() {
-    auto* rail = new QFrame; m_rail = rail; rail->setObjectName("sidebar"); rail->setFixedWidth(208);
-    auto* layout = new QVBoxLayout(rail); layout->setContentsMargins(10, 12, 11, 14); layout->setSpacing(2);
-    // Under each kind, its favourites and its games: shown only while that kind is the one on screen.
-    const auto games = [rail, layout](const char* name, QWidget*& host, QVBoxLayout*& list) {
-        host = new QWidget; list = new QVBoxLayout(host); list->setContentsMargins(0, 0, 0, 0); list->setSpacing(1);
-        auto* scroll = new QScrollArea(rail); scroll->setObjectName(name); scroll->setWidgetResizable(true); scroll->setWidget(host); scroll->setFrameShape(QFrame::NoFrame); scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); scroll->setMaximumHeight(0);
-        // The list of games takes the height it needs before the empty space below does, and scrolls only when the rail is full.
-        layout->addWidget(scroll, 1000);
-    };
-    auto* clips = new NavButton(QStringLiteral("clips"), QStringLiteral("Clips")); clips->setObjectName("nav-clips"); m_clipsNav = clips; layout->addWidget(clips);
-    games("nav-games", m_subNavHost, m_subNav);
-    auto* shots = new NavButton(QStringLiteral("image"), QStringLiteral("Screenshots")); shots->setObjectName("nav-screenshots"); m_shotsNav = shots; layout->addWidget(shots);
-    games("nav-screenshot-games", m_shotSubNavHost, m_shotSubNav); layout->addSpacing(8);
-    auto* share = new NavButton(QStringLiteral("compress"), QStringLiteral("Compresseur")); share->setObjectName("nav-compressor"); m_compressNav = share; layout->addWidget(share);
-    auto* settings = new NavButton(QStringLiteral("settings"), QStringLiteral("Réglages")); settings->setObjectName("nav-settings"); m_settingsNav = settings; layout->addWidget(settings); layout->addStretch(1);
+    // A narrow bar of four pages, the logo above them; the games are filters at the top of each library.
+    auto* rail = new QFrame; m_rail = rail; rail->setObjectName("sidebar"); rail->setFixedWidth(86);
+    auto* layout = new QVBoxLayout(rail); layout->setContentsMargins(6, 14, 5, 12); layout->setSpacing(0); layout->addWidget(new RailLogo); layout->addSpacing(32);
+    auto* clips = new NavButton(QStringLiteral("clips"), QStringLiteral("Clips")); clips->setObjectName("nav-clips"); m_clipsNav = clips; layout->addWidget(clips); layout->addSpacing(19);
+    auto* shots = new NavButton(QStringLiteral("image"), QStringLiteral("Captures")); shots->setObjectName("nav-screenshots"); m_shotsNav = shots; layout->addWidget(shots); layout->addSpacing(19);
+    auto* share = new NavButton(QStringLiteral("compress"), QStringLiteral("Compresser")); share->setObjectName("nav-compressor"); m_compressNav = share; layout->addWidget(share);
+    auto* settings = new NavButton(QStringLiteral("settings"), QStringLiteral("Réglages")); settings->setObjectName("nav-settings"); m_settingsNav = settings;
+    layout->addStretch(1);
+
     // A newer version waits here, out of the way, until the user wants it.
     m_updateButton = new Button(QStringLiteral("save"), QString(), Button::Primary, Button::Small); m_updateButton->setObjectName("update-available"); m_updateButton->hide(); layout->addWidget(m_updateButton); layout->addSpacing(8);
+    // The settings sit at the foot of the bar, apart from the three pages of clips, just above the version.
+    layout->addWidget(settings); layout->addSpacing(19);layout->addWidget(separator());layout->addSpacing(8);
     connect(m_updateButton, &QPushButton::clicked, this, [this] { showUpdate(); });
-    auto* foot = new QVBoxLayout; foot->setContentsMargins(10, 0, 10, 0); foot->setSpacing(2); auto* local = new QHBoxLayout; local->setSpacing(6);
-    local->addWidget(new IconLabel(QStringLiteral("lock"), tk::text2, 14)); local->addWidget(label(QStringLiteral("Vos clips restent sur ce PC"), "small"), 1); foot->addLayout(local);
+    auto* foot = new QVBoxLayout; foot->setContentsMargins(0, 0, 0, 0); foot->setSpacing(6);
     // The version opens the journal of the versions, on the one in use.
-    auto* version = new QPushButton(QStringLiteral("Version %1").arg(CLIPSAPP_VERSION)); version->setObjectName("app-version"); version->setFont(uiFont(12)); version->setCursor(Qt::PointingHandCursor); version->setFocusPolicy(Qt::TabFocus);
+    auto* version = new QPushButton(QStringLiteral(CLIPSAPP_VERSION)); version->setObjectName("app-version"); version->setFont(uiFont(11)); version->setCursor(Qt::PointingHandCursor); version->setFocusPolicy(Qt::TabFocus);
+    m_versionButton=version;version->setCheckable(true);
     version->setToolTip(QStringLiteral("Voir les nouveautés de chaque version")); version->setFlat(true);
-    setThemedStyleSheet(version, QStringLiteral("QPushButton#app-version { border: none; background: transparent; padding: 0; text-align: left; color: {text3}; } QPushButton#app-version:hover { color: {text}; text-decoration: underline; }"));
-    foot->addWidget(version, 0, Qt::AlignLeft); layout->addLayout(foot);
+    setThemedStyleSheet(version, QStringLiteral("QPushButton#app-version { border: none; background: transparent; padding: 0; text-align: center; color: {text2}; } QPushButton#app-version:hover, QPushButton#app-version:checked { color: {accent};background:{accentSoft};border-radius:16px; }"));
+    version->setText(QStringLiteral("v")+version->text()+"\nJournal");version->setFixedSize(74,60);version->setFont(uiFont(13,QFont::DemiBold));
+    foot->addWidget(version, 0, Qt::AlignHCenter); layout->addLayout(foot);
+    for (auto* button : {clips, shots, share, settings}) layout->setAlignment(button, Qt::AlignHCenter);
     connect(version, &QPushButton::clicked, this, [this] { showChangelog(); });
-    connect(clips, &QPushButton::clicked, this, [this] { m_libraryFilter = LibraryPage::All; m_libraryGame.clear(); m_library->setFilter(LibraryPage::All); setPage(Library); });
-    connect(shots, &QPushButton::clicked, this, [this] { m_shotFilter = LibraryPage::All; m_shotGame.clear(); m_shots->setFilter(LibraryPage::All); setPage(Screenshots); });
+    // A page keeps the filter chosen in it: coming back to it does not undo the choice.
+    connect(clips, &QPushButton::clicked, this, [this] { setPage(Library); });
+    connect(shots, &QPushButton::clicked, this, [this] { setPage(Screenshots); });
     connect(share, &QPushButton::clicked, this, [this] { setPage(Compressor); refreshOldCopies(); });
     connect(settings, &QPushButton::clicked, this, [this] { setPage(Settings); });
     return rail;
 }
 void MainWindow::rebuildRail() {
-    const auto* current = m_pages->currentWidget();
-    const bool clipsShown = current == m_library || current == m_editor, shotsShown = current == m_shots || current == m_shotEditor;
-    // The rows of one kind: its favourites, its games by number, and what has none.
-    const auto fill = [this](QVBoxLayout* list, const char* scrollName, const QList<ClipEntry>& entries, bool shown, int& filter, QString& selected, LibraryPage* page, Page target) {
-        while (auto* child = list->takeAt(0)) { if (child->widget()) { child->widget()->hide(); child->widget()->deleteLater(); } delete child; }
+    // The filters of one kind, offered at the top of the page they filter: every entry, the favourites, its games by number, and what has none.
+    const auto fill = [this](const QList<ClipEntry>& entries, int& filter, QString& selected, LibraryPage* page) {
         QHash<QString, int> counts; int favorites = 0; for (const auto& entry : entries) { ++counts[entry.game]; if (m_labels.isFavorite(entry.path)) ++favorites; }
         QList<QPair<QString, int>> games; for (auto it = counts.cbegin(); it != counts.cend(); ++it) if (it.key() != unclassified) games.append({it.key(), it.value()});
         std::sort(games.begin(), games.end(), [](const auto& left, const auto& right) { return left.second != right.second ? left.second > right.second : left.first.localeAwareCompare(right.first) < 0; });
-        int rows = 0;
-        const auto add = [&](const QString& text, int count, int kind, const QString& game) {
-            auto* button = new NavButton(QString(), text, true); button->setNote(QString::number(count)); button->setProperty("filter", kind); button->setProperty("game", game); button->setToolTip(text); list->addWidget(button); ++rows;
-            connect(button, &QPushButton::clicked, this, [this, &filter, &selected, page, target, kind, game] { filter = kind; selected = game; page->setFilter(LibraryPage::Filter(kind), game); setPage(target); });
-        };
-        if (shown) {
-            if (!entries.isEmpty()) add(QStringLiteral("Favoris"), favorites, LibraryPage::Favorites, {});
-            for (const auto& game : games) add(game.first, game.second, LibraryPage::Game, game.first);
-            if (counts.contains(unclassified) && !games.isEmpty()) add(QStringLiteral("Non classés"), counts.value(unclassified), LibraryPage::Game, unclassified);
-        }
         // A filter whose last entry has gone falls back to every one.
         if (filter == LibraryPage::Game && !counts.contains(selected)) { filter = LibraryPage::All; selected.clear(); page->setFilter(LibraryPage::All); }
-        m_rail->findChild<QScrollArea*>(scrollName)->setMaximumHeight(rows ? rows * 31 + 3 : 0);
+        QList<LibraryPage::Chip> chips;
+        if (!entries.isEmpty()) { chips.append({QStringLiteral("Tous"), int(entries.size()), LibraryPage::All, {}}); chips.append({QStringLiteral("Favoris"), favorites, LibraryPage::Favorites, {}}); }
+        for (const auto& game : games) chips.append({game.first, game.second, LibraryPage::Game, game.first});
+        if (counts.contains(unclassified) && !games.isEmpty()) chips.append({QStringLiteral("Non classés"), counts.value(unclassified), LibraryPage::Game, unclassified});
+        page->setChips(chips);
     };
-    fill(m_subNav, "nav-games", m_clips, clipsShown, m_libraryFilter, m_libraryGame, m_library, Library);
-    fill(m_shotSubNav, "nav-screenshot-games", m_images, shotsShown, m_shotFilter, m_shotGame, m_shots, Screenshots);
+    fill(m_clips, m_libraryFilter, m_libraryGame, m_library);
+    fill(m_images, m_shotFilter, m_shotGame, m_shots);
     nav(m_clipsNav)->setNote(QString::number(m_clips.size())); nav(m_shotsNav)->setNote(QString::number(m_images.size())); updateNav();
 }
 void MainWindow::updateNav() {
     const auto* current = m_pages->currentWidget(); const bool library = current == m_library, shots = current == m_shots;
-    nav(m_clipsNav)->setChecked(library && m_libraryFilter == LibraryPage::All); nav(m_shotsNav)->setChecked(shots && m_shotFilter == LibraryPage::All);
+    // The filters are in the page: the side bar only says which page is shown.
+    m_versionButton->setChecked(current==m_journal);
+    nav(m_clipsNav)->setChecked(library || current==m_editor); nav(m_shotsNav)->setChecked(shots || current==m_shotEditor);
     nav(m_compressNav)->setChecked(current == m_compressor); nav(m_settingsNav)->setChecked(current == m_settings);
-    const auto check = [](QVBoxLayout* list, bool on, int filter, const QString& game) {
-        for (int index = 0; index < list->count(); ++index) if (auto* button = qobject_cast<QPushButton*>(list->itemAt(index)->widget()))
-            button->setChecked(on && button->property("filter").toInt() == filter && button->property("game").toString() == game);
-    };
-    check(m_subNav, library, m_libraryFilter, m_libraryGame); check(m_shotSubNav, shots, m_shotFilter, m_shotGame);
     // A library compressing in the background says how far it is, beside its entry.
     if (m_compress->running() && !m_compress->options().review) nav(m_compressNav)->setNote(QStringLiteral("%1 %").arg(m_compress->percent()), true);
     else if (m_batch->running()) nav(m_compressNav)->setNote(QStringLiteral("%1 %").arg(m_batch->percent()), true);
     else nav(m_compressNav)->setNote(QString());
-}void MainWindow::setPage(Page page) {
+}
+void MainWindow::setPage(Page page) {
     auto* target = m_pages->widget(page);
+    const auto old=m_pages->currentIndex();
+    if(old!=page && m_pendingTrash)m_pendingTrash->close();
+    if(old!=page && isVisible()){
+        QWidget* choices[]={m_clipsNav,m_compressNav,m_settingsNav,m_clipsNav,nullptr,m_shotsNav,m_shotsNav,m_versionButton};
+        if(old>=0)motion::glide(choices[old],choices[page]);
+        if(old!=Editor&&old!=ScreenshotView)motion::reveal(m_pages);
+    }
     if (page != Editor) m_editor->release();
-    // The editors take the width of the rail.
-    m_rail->setVisible(page != Editor && page != ScreenshotView); m_rail->setEnabled(page != Onboarding);
-    const auto kindOf = [this](const QWidget* widget) { return widget == m_library || widget == m_editor ? 1 : widget == m_shots || widget == m_shotEditor ? 2 : 0; };
-    const bool otherKind = kindOf(m_pages->currentWidget()) != kindOf(target);
+    const bool editing = page==Editor || page==ScreenshotView;
+    m_library->searchBox()->setEnabled(!editing && page!=Onboarding);
+    m_shots->searchBox()->setEnabled(!editing && page!=Onboarding);
+    m_rail->setVisible(!editing || width()>=1360); m_rail->setEnabled(page != Onboarding);
     m_pages->setCurrentWidget(target);
+    m_strip->showSearch(page==Screenshots||page==ScreenshotView);
+    if(page==Library&&old==Editor)m_library->updateFilters();
     if (page == Settings && m_settings->currentTab() == 1) m_settings->refreshSources();
     m_toasts->setBottomInset((page == Library && !m_library->selectedPaths().isEmpty()) || (page == Screenshots && !m_shots->selectedPaths().isEmpty()) || (page == Compressor && m_compressor->selectionShown()) ? 88 : 20);
-    // The games of the rail are those of the kind on screen.
-    if (otherKind) rebuildRail();
     updateNav(); updateCapture();
 }
 RecordingProfile& MainWindow::profile() {
@@ -547,10 +787,18 @@ bool MainWindow::saveConfig(bool announce) {
     if (!m_store.save(m_config, error)) { m_toasts->show(ToastHost::Error, QStringLiteral("Réglages non enregistrés"), error); return false; }
     const bool changedFolder = m_saved.libraryPath != m_config.libraryPath, changedShortcut = m_saved.startMenuShortcut != m_config.startMenuShortcut, changedLogin = m_saved.launchAtLogin != m_config.launchAtLogin;
     const bool changedScreenshotKey = m_saved.screenshotHotkey != m_config.screenshotHotkey, changedRecordKey = m_saved.recordHotkey != m_config.recordHotkey, changedTheme = m_saved.theme != m_config.theme;
+    const bool changedRegionKey = m_saved.regionHotkey != m_config.regionHotkey;
+    const bool changedMarkKey = m_saved.bookmarkHotkey != m_config.bookmarkHotkey;
     const bool changedReplayKey = m_saved.activeProfile() && m_saved.activeProfile()->replay.hotkey != profile().replay.hotkey;
     if (m_saved.autoReplay != m_config.autoReplay || m_saved.replayGames != m_config.replayGames) qInfo("Replay automatique : %s, %lld jeu(x) suivi(s).", qUtf8Printable(m_config.autoReplay), qlonglong(m_config.replayGames.size()));
-    m_loadError.clear(); m_saved = m_config; m_settings->setSaved(m_saved); setWindowModified(false);
-    refreshTray(); spreadMix(); if (changedScreenshotKey) bindScreenshotHotkey(true); if (changedRecordKey) bindRecordHotkey(true);
+    m_loadError.clear(); m_saved = m_config; declareGames(m_saved.replayGames); m_settings->setSaved(m_saved); setWindowModified(false);
+    if (changedRegionKey) m_regionHotkey->unbind();
+    if (changedScreenshotKey) m_shotHotkey->unbind();
+    if (changedMarkKey) m_markHotkey->unbind();
+    if (changedRecordKey) m_recordHotkey->unbind();
+    if (changedReplayKey) m_globalHotkey->unbind();
+    refreshTray(); spreadMix(); if (changedScreenshotKey) bindScreenshotHotkey(true); if (changedRecordKey) bindRecordHotkey(true); if (changedMarkKey) bindMarkHotkey(true);
+    if (changedRegionKey) bindRegionHotkey();
     if (changedTheme) refreshIcons(true);
     // Saved during a capture: the next clips go to the new folder, the replay answers its new key.
     if (changedFolder) m_replay->setDirectory(m_config.libraryPath);
@@ -567,7 +815,7 @@ bool MainWindow::saveConfig(bool announce) {
 void MainWindow::revertConfig() {
     const bool folder = m_config.libraryPath != m_saved.libraryPath;
     m_config = m_saved; m_settings->load(); m_settings->setSaved(m_saved); setWindowModified(false); updateCapture();
-    if (folder) { refreshLibrary(); refreshOldCopies(); }
+    if (folder) { refreshLibrary(); refreshOldCopies(); refreshScreenshots(); }
 }
 void MainWindow::chooseLibraryFolder() {
     const auto state = m_replay->state();
@@ -576,14 +824,32 @@ void MainWindow::chooseLibraryFolder() {
     }
     const auto directory = QFileDialog::getExistingDirectory(this, QStringLiteral("Dossier des clips et captures d'écran"), m_config.libraryPath);
     if (directory.isEmpty()) return;
-    m_settings->setFolder(QDir::fromNativeSeparators(directory)); m_settings->collect(); setWindowModified(dirty()); m_library->setLoading(true); refreshLibrary(); refreshOldCopies();
+    const QString chosen = QDir::fromNativeSeparators(directory);
+    if (m_pages->currentWidget() == m_library) {
+        // This picker is also available on the empty library, outside Settings.
+        // Commit just the folder. Never apply the rest of the pending form.
+        AppConfig saved = m_saved; saved.libraryPath = chosen;
+        QString error;
+        if (!m_loadError.isEmpty() || !m_store.save(saved, error)) {
+            m_toasts->show(ToastHost::Error, QStringLiteral("Dossier inchangé"),
+                           m_loadError.isEmpty() ? error : m_loadError);
+            return;
+        }
+        m_saved = saved;
+        m_settings->setSaved(m_saved);
+        m_replay->setDirectory(chosen);
+    }
+    m_settings->setFolder(chosen); m_settings->collect(); setWindowModified(dirty());
+    if (m_pages->currentWidget() == m_library) {
+        m_library->setLoading(true); refreshLibrary(); refreshOldCopies(); refreshScreenshots();
+    }
 }
 void MainWindow::refreshLibrary() {
-    m_library->setLibraryPath(m_config.libraryPath);
+    m_library->setLibraryPath(m_saved.libraryPath);
     // Followed from the first reading on; a folder created since, by the first clip saved, is followed from then.
-    m_folderWatch->watch(m_config.libraryPath);
+    m_folderWatch->watch(m_saved.libraryPath);
     if (m_scan->isRunning()) { m_rescanPending = true; return; }
-    const auto directory = m_config.libraryPath; m_scan->setFuture(QtConcurrent::run([directory] { return scanLibrary(directory); }));
+    const auto directory = m_saved.libraryPath; m_scan->setFuture(QtConcurrent::run([directory] { return scanLibrary(directory); }));
 }
 void MainWindow::rebuildLibrary() {
     QList<LibraryItem> items; items.reserve(m_clips.size());
@@ -592,21 +858,27 @@ void MainWindow::rebuildLibrary() {
 }
 void MainWindow::refreshOldCopies() {
     if (m_shareScan->isRunning()) { m_shareRescanPending = true; return; }
-    const auto directory = QDir(m_config.libraryPath).filePath("Partage Discord"); m_shareScan->setFuture(QtConcurrent::run([directory] { return scanLibrary(directory, true); }));
+    const auto directory = QDir(m_saved.libraryPath).filePath("Partage Discord"); m_shareScan->setFuture(QtConcurrent::run([directory] { return scanLibrary(directory, true); }));
 }
 void MainWindow::updateBusy() {
     // A library compressing in the background leaves the rest usable: only its own clips wait for it.
-    const bool trashing = m_trash->isRunning() || m_rename->isRunning(), sharing = m_batch->running() || (m_compress->busy() && m_compress->options().review);
+    const bool trashing = filesBusy(), sharing = m_batch->running() || (m_compress->busy() && m_compress->options().review);
     m_library->setBusy(trashing, sharing); m_shots->setBusy(trashing, false); m_compressor->setBusy(trashing || sharing || m_compress->busy()); m_editor->setSharingBusy(sharing || trashing);
 }
 void MainWindow::savedFeedback(const QString& path) {
     if (m_config.clipSavedSound) playClipSavedSound(m_config.clipSavedSoundId, m_config.clipSavedSoundVolume);
     // The game usually has the focus at this moment: the system notification is the one that will be seen.
-    if (m_config.clipSavedNotification && QSystemTrayIcon::isSystemTrayAvailable() && !isActiveWindow()) { m_tray->show(); m_tray->showMessage(QStringLiteral("Clip sauvegardé"), QFileInfo(path).completeBaseName(), QSystemTrayIcon::NoIcon, 4000); }
+    notifyCapture(QStringLiteral("Clip sauvegardé"), QFileInfo(path).completeBaseName());
 }
-void MainWindow::openCompressor(QStringList paths, int goal, bool fromEditor, bool library) {
+void MainWindow::openCompressor(QStringList paths, int goal, bool fromEditor, bool library, bool quick) {
+    m_library->review()->pause();
     if (m_compressDialog) { m_compressDialog->raise(); return; }
-    if (m_trash->isRunning() || m_rename->isRunning() || m_editor->exporting() || m_batch->running()) return;
+    if (filesBusy() || m_editor->exporting() || m_batch->running()) return;
+    if(goal!=CompressorDialog::Discord && !paths.isEmpty()) {
+        const auto count=paths.removeIf([this](const QString& path){return m_protected.contains(path);});
+        if(count)m_toasts->show(ToastHost::Info,"Originaux protégés",QStringLiteral("%1 fichier(s) exclus de la compression. L’export Discord reste disponible.").arg(count));
+        if(paths.isEmpty())return;
+    }
     // A library compressing in the background is shown rather than a second compression started beside it.
     if (goal != CompressorDialog::Discord && m_compress->busy() && !paths.isEmpty()) {
         m_toasts->show(ToastHost::Info, QStringLiteral("Une compression est en cours"), QStringLiteral("Elle continue en arrière-plan ; les autres clips attendront sa fin."), {{QStringLiteral("Voir"), [this] { openCompressor({}, CompressorDialog::Space); }}}, QStringLiteral("compress"));
@@ -616,6 +888,13 @@ void MainWindow::openCompressor(QStringList paths, int goal, bool fromEditor, bo
     CompressorDialog::Setup setup; setup.paths = paths; setup.goal = CompressorDialog::Goal(goal); setup.library = library; setup.volume = m_saved.playbackVolume; setup.capturing = m_replay->state() == ReplayEngine::State::Starting || m_replay->state() == ReplayEngine::State::Running;
     // From the editor, a Discord copy carries the edit when the clip was changed; saving room works on its file.
     if (fromEditor) { if (!m_editor->ready()) return; if (m_editor->touched()) { setup.editedInfo = m_editor->clipInfo(); setup.edited = m_editor->currentEdit(); setup.editedChanges = true; } }
+    if (quick) {
+        auto* review=m_library->review();
+        if (paths.size()!=1 || !review->ready() || review->path()!=paths.first()) return;
+        if (review->trimmed()) {
+            setup.editedInfo=review->info(); setup.edited=review->edit(); setup.editedChanges=true;
+        }
+    }
     // Each clip leaves with the usual levels of its own game.
     const ShareOptions options{QString(), m_config.discordLimitBytes, m_config.discordCodec, m_config.discordAutoResize, m_saved.defaultMix, [this](const QString& path) { return mixForClip(path); }};
     CompressSettings settings; settings.level = m_saved.compressLevel; settings.processor = m_saved.compressProcessor;
@@ -633,8 +912,6 @@ void MainWindow::openCompressor(QStringList paths, int goal, bool fromEditor, bo
     });
     connect(dialog, &CompressorDialog::copyRequested, this, &MainWindow::copyFiles);
     // Afterwards, never while the window itself is being destroyed with its dialog.
-    // The comparison listens at the level of the full-screen player, and the level chosen there is kept for both.
-    connect(dialog, &CompressorDialog::volumeChanged, this, [this](int percent) { m_config.playbackVolume = m_saved.playbackVolume = percent; if (m_viewer) m_viewer->setVolume(percent); m_volumeToSave = true; });
     connect(dialog, &QObject::destroyed, this, [this] {
         updateBusy(); updateNav(); refreshLibrary();
         QString error; if (std::exchange(m_volumeToSave, false) && m_loadError.isEmpty() && !m_store.save(m_saved, error)) m_toasts->show(ToastHost::Error, QStringLiteral("Volume non enregistré"), error);
@@ -642,24 +919,132 @@ void MainWindow::openCompressor(QStringList paths, int goal, bool fromEditor, bo
     }, Qt::QueuedConnection);
     dialog->open();
 }
+bool MainWindow::filesBusy() const { return m_trash->isRunning() || m_rename->isRunning() || m_move->isRunning(); }
+QString MainWindow::filingFolder(const QString& path, const QString& game) const {
+    const bool image = isImageFile(path); const auto root = image ? screenshotsDirectory(m_saved.libraryPath) : m_saved.libraryPath;
+    if (!isInside(path, root)) return {};
+    if (game.isEmpty()) {
+        // Back where classifying took it from, as long as that is still in the library.
+        const auto origin = m_labels.originOf(path);
+        if (origin.isEmpty() || (!samePath(origin, root) && !isInside(origin, root)) || samePath(QFileInfo(path).absolutePath(), origin)) return {};
+        return origin;
+    }
+    const auto folder = categoryFolder(root, game);
+    // The folders the library keeps for itself never become a game's.
+    if (!image) for (const auto& own : {QStringLiteral("Screenshots"), QStringLiteral("Partage Discord")}) if (QDir(folder).dirName().compare(own, Qt::CaseInsensitive) == 0) return {};
+    // Already in the folder of its game, at any depth: it stays.
+    return isInside(path, folder) ? QString() : folder;
+}
 void MainWindow::classifyClips(const QStringList& paths, const QString& game) {
-    if (paths.isEmpty() || m_trash->isRunning()) return;
-    QString error; const auto name = game.trimmed();
-    if (!m_labels.setGames(paths, name, error)) { m_toasts->show(ToastHost::Error, QStringLiteral("Classement non enregistré"), error); return; }
-    m_selectAfterScan = paths; refreshLibrary(); refreshScreenshots();
-    const auto count = paths.size(); const bool images = std::all_of(paths.cbegin(), paths.cend(), [](const QString& path) { return isImageFile(path); });
-    const auto many = images ? QStringLiteral("screenshots") : QStringLiteral("clips"), one = images ? QStringLiteral("Screenshot") : QStringLiteral("Clip");
-    m_toasts->show(ToastHost::Ok, name.isEmpty() ? (count > 1 ? QStringLiteral("%1 %2 rendus à leur dossier d'origine").arg(count).arg(many) : QStringLiteral("%1 rendu à son dossier d'origine").arg(one)) : (count > 1 ? QStringLiteral("%1 %2 classés dans « %3 »").arg(count).arg(many, name) : QStringLiteral("%1 classé dans « %2 »").arg(one, name)),
-        QStringLiteral("Les fichiers ne sont pas déplacés."));
+    if (paths.isEmpty()) return;
+    if (filesBusy() || m_editor->exporting() || m_batch->running() || m_shotEditor->saving()) { m_toasts->show(ToastHost::Info, QStringLiteral("Classement en attente"), QStringLiteral("Attendez la fin du traitement en cours.")); return; }
+    if (std::any_of(paths.cbegin(), paths.cend(), [this](const QString& path) { return compressing(path); })) { m_toasts->show(ToastHost::Info, QStringLiteral("Clip en cours de compression"), QStringLiteral("Attendez la fin de sa compression, ou arrêtez-la depuis le Compresseur.")); return; }
+    const auto name = game.trimmed().left(80); QList<Filed> plan; QList<FileMove> moves;
+    for (const auto& path : paths) {
+        const auto file = QFileInfo(path).absoluteFilePath(); plan.append({file, file, name});
+        if (const auto folder = filingFolder(file, name); !folder.isEmpty()) moves.append({file, folder});
+    }
+    startFiling(plan, moves, false);
+}
+void MainWindow::startFiling(const QList<Filed>& plan, const QList<FileMove>& moves, bool automatic) {
+    if (moves.isEmpty()) { finishFiling(plan, {}, automatic); return; }
+    m_filing = plan; m_filingAutomatic = automatic;
+    // The editor holds its clip open: it lets go for the time of the move, and opens the clip again after when it is shown.
+    const auto open = m_editor->clipPath();
+    if (!open.isEmpty() && std::any_of(moves.cbegin(), moves.cend(), [&open](const FileMove& move) { return samePath(move.from, open); })) { if (m_pages->currentWidget() == m_editor) m_reopenAfterMove = open; m_editor->suspend(); }
+    m_library->releasePreview(); m_cache->setActive(false);
+    auto analyses = m_editor->pendingAnalyses(); auto preview = m_cache->pending();
+    m_move->setFuture(QtConcurrent::run([moves, analyses, preview]() mutable {
+        for (auto& task : analyses) task.waitForFinished();
+        if (preview.isStarted()) preview.waitForFinished();
+        return moveFiles(moves);
+    }));
+    updateBusy();
+}
+void MainWindow::finishFiling(QList<Filed> plan, const FileMoves& result, bool automatic) {
+    // What the window keeps for each file follows it to its new place.
+    QHash<QString, QString> moved; bool marked = false;
+    for (const auto& move : result.moved) {
+        moved.insert(move.from, move.to);
+        if(m_protected.remove(move.from)){m_protected.insert(move.to);marked=true;}
+        if (m_marks.contains(move.from)) { m_marks.insert(move.to, m_marks.take(move.from)); if(m_markLabels.contains(move.from))m_markLabels.insert(move.to,m_markLabels.take(move.from)); marked = true; }
+        m_editor->moveClip(move.from, move.to); m_shotEditor->moveImage(move.from, move.to);
+        if (m_fresh.remove(move.from)) m_fresh.insert(move.to);
+        if (m_freshShots.remove(move.from)) m_freshShots.insert(move.to);
+    }
+    if (marked) saveMarks();
+    QStringList clips, shots; for (auto& filed : plan) { filed.to = moved.value(filed.from, filed.from); (isImageFile(filed.to) ? shots : clips).append(filed.to); }
+    QString error; const bool labelled = m_labels.file(plan, error);
+    if (!automatic) { m_selectAfterScan = clips; m_selectShotsAfterScan = shots; }
+    refreshLibrary(); refreshScreenshots();
+    if (const auto reopen = std::exchange(m_reopenAfterMove, QString()); !reopen.isEmpty()) openClip(moved.value(reopen, reopen));
+    if (!labelled) { m_toasts->show(ToastHost::Error, QStringLiteral("Classement non enregistré"), error); return; }
+    const int count = plan.size(), done = result.moved.size(), failed = result.errors.size();
+    QStringList folders; for (const auto& move : result.moved) if (const auto folder = QStringLiteral("« %1 »").arg(QFileInfo(move.to).absoluteDir().dirName()); !folders.contains(folder) && folders.size() < 3) folders.append(folder);
+    if (automatic) {
+        if (done) m_toasts->show(ToastHost::Ok, done > 1 ? QStringLiteral("%1 fichiers classés rangés dans le dossier de leur jeu").arg(done) : QStringLiteral("Un fichier classé rangé dans le dossier de son jeu"),
+            QStringLiteral("Classer un clip le range maintenant aussi dans le dossier du jeu. ") + (folders.size() > 1 ? QStringLiteral("Dossiers : ") : QStringLiteral("Dossier : ")) + folders.join(QStringLiteral(", ")) + '.');
+        if (failed) m_toasts->show(ToastHost::Warn, failed > 1 ? QStringLiteral("%1 fichiers classés n'ont pas pu être rangés").arg(failed) : QStringLiteral("Un fichier classé n'a pas pu être rangé"),
+            result.errors.first() + QStringLiteral("\n\nIls restent classés dans Clipsapp ; Clipsapp réessaiera au prochain lancement."));
+        return;
+    }
+    if (failed) {
+        m_toasts->show(ToastHost::Warn, failed > 1 ? QStringLiteral("%1 fichiers n'ont pas pu être déplacés").arg(failed) : QStringLiteral("Le fichier n'a pas pu être déplacé"),
+            result.errors.first() + (failed > 1 ? QStringLiteral("\n\nIls sont classés dans Clipsapp et restent dans leur dossier actuel.") : QStringLiteral("\n\nIl est classé dans Clipsapp et reste dans son dossier actuel.")));
+        return;
+    }
+    const bool images = std::all_of(plan.cbegin(), plan.cend(), [](const Filed& filed) { return isImageFile(filed.to); });
+    const auto many = images ? QStringLiteral("screenshots") : QStringLiteral("clips"), one = images ? QStringLiteral("Screenshot") : QStringLiteral("Clip"); const auto name = plan.first().game;
+    const auto title = name.isEmpty() ? (count > 1 ? QStringLiteral("%1 %2 rendus à leur dossier d'origine").arg(count).arg(many) : QStringLiteral("%1 rendu à son dossier d'origine").arg(one)) : (count > 1 ? QStringLiteral("%1 %2 classés dans « %3 »").arg(count).arg(many, name) : QStringLiteral("%1 classé dans « %2 »").arg(one, name));
+    QString detail;
+    if (name.isEmpty()) detail = done ? (done > 1 ? QStringLiteral("Les fichiers sont revenus là où ils étaient.") : QStringLiteral("Le fichier est revenu dans %1.").arg(folders.value(0))) : (count > 1 ? QStringLiteral("Ils reprennent le nom de leur dossier.") : QStringLiteral("Il reprend le nom de son dossier."));
+    else detail = done ? (count > 1 ? QStringLiteral("Les fichiers sont dans le dossier %1.") : QStringLiteral("Le fichier est dans le dossier %1.")).arg(folders.join(QStringLiteral(", "))) : (count > 1 ? QStringLiteral("Ils étaient déjà dans le dossier du jeu.") : QStringLiteral("Il était déjà dans le dossier du jeu."));
+    m_toasts->show(ToastHost::Ok, title, detail);
+}
+void MainWindow::fileClassifiedClips() {
+    // Once a launch, when nothing else touches the files; otherwise at the next reading of the lists.
+    if (m_classifiedFiled || !m_scanned || !m_imagesScanned || filesBusy() || m_editor->exporting() || m_batch->running() || m_compress->busy() || m_shotEditor->saving()) return;
+    m_classifiedFiled = true; QList<Filed> plan; QList<FileMove> moves;
+    for (const auto* list : {&m_clips, &m_images}) for (const auto& entry : *list) {
+        const auto game = m_labels.gameFor(entry.path, {}); if (game.isEmpty()) continue;
+        const auto folder = filingFolder(entry.path, game); if (folder.isEmpty()) continue;
+        plan.append({entry.path, entry.path, game}); moves.append({entry.path, folder});
+    }
+    if (!moves.isEmpty()) startFiling(plan, moves, true);
 }
 void MainWindow::deleteClips(QStringList paths, bool confirmed, bool permanent) {
-    if (paths.isEmpty() || m_trash->isRunning() || m_rename->isRunning() || m_editor->exporting() || m_batch->running()) return;
+    if(m_pendingTrash && m_pendingTrash->isVisible())return;
+    const auto protectedCount=paths.removeIf([this](const QString& path){return m_protected.contains(path);});
+    if(protectedCount)m_toasts->show(ToastHost::Info,"Protection active",QStringLiteral("%1 fichier(s) protégés conservés.").arg(protectedCount));
+    if (paths.isEmpty() || filesBusy() || m_editor->exporting() || m_batch->running()) return;
     if (std::any_of(paths.cbegin(), paths.cend(), [this](const QString& path) { return compressing(path); })) { m_toasts->show(ToastHost::Info, QStringLiteral("Clip en cours de compression"), QStringLiteral("Attendez la fin de sa compression, ou arrêtez-la depuis le Compresseur.")); return; }
     const bool copies = std::all_of(paths.begin(), paths.end(), [](const QString& path) { return path.endsWith(QStringLiteral(".discord.mp4"), Qt::CaseInsensitive); });
     if (!confirmed) { const auto answer = confirmTrash(this, paths, copies); if (answer == Deletion::Kept) return; permanent = answer == Deletion::Permanent; }
+    // The real Windows recycle bin is never modified until the undo window
+    // has closed. Drop the request on navigation, shutdown or file changes.
+    if(!confirmed && !permanent && (m_pages->currentWidget()==m_library || m_pages->currentWidget()==m_shots)){
+        QList<QPair<qint64,qint64>> identities;
+        for(const auto& path:paths){QFileInfo f(path);identities.append({f.size(),f.lastModified().toMSecsSinceEpoch()});}
+        auto* toast=m_toasts->show(ToastHost::Info,QStringLiteral("Corbeille dans 5 secondes"),
+            QStringLiteral("%1 fichier(s) · Ctrl + Z pour annuler").arg(paths.size()),{{"Annuler",[]{}}},"trash",true);
+        m_pendingTrash=toast;
+        toast->setProperty("pendingTrash",true);
+        QTimer::singleShot(5000,Qt::PreciseTimer,toast,[this,toast,paths,identities]{
+            if(m_pendingTrash!=toast||!toast->isVisible()||isMinimized()||QApplication::activeModalWidget()) { toast->close();return; }
+            m_pendingTrash=nullptr;toast->close();
+            for(int i=0;i<paths.size();++i){
+                QFileInfo f(paths[i]);
+                if(!f.isFile()||f.size()!=identities[i].first||f.lastModified().toMSecsSinceEpoch()!=identities[i].second){
+                    m_toasts->show(ToastHost::Warn,"Mise à la corbeille annulée","La sélection a changé sur le disque.");return;
+                }
+            }
+            deleteClips(paths,true,false);
+        });
+        return;
+    }
     if (paths.contains(m_editor->clipPath())) { m_editor->suspend(); setPage(Library); }
     if (m_shotEditor->saving()) { m_toasts->show(ToastHost::Info, QStringLiteral("Un instant"), QStringLiteral("L'image recadrée est en cours d'enregistrement.")); return; }
-    m_cache->setActive(false);
+    m_library->releasePreview(); m_cache->setActive(false);
     // Deleted for good when asked: never through the trash operation, whatever it is.
     m_trashPermanent = permanent; const auto operation = permanent ? permanentDeletion() : m_trashOperation; auto analyses = m_editor->pendingAnalyses(); auto preview = m_cache->pending();
     m_trash->setFuture(QtConcurrent::run([paths, operation, analyses, preview]() mutable {
@@ -672,10 +1057,11 @@ void MainWindow::deleteClips(QStringList paths, bool confirmed, bool permanent) 
     updateBusy();
 }
 void MainWindow::renameClip(const QString& path, const QString& name) {
-    if (m_trash->isRunning() || m_rename->isRunning() || m_editor->exporting() || m_batch->running() || compressing(path)) { m_toasts->show(ToastHost::Info, QStringLiteral("Renommage en attente"), QStringLiteral("Attendez la fin du traitement en cours.")); return; }
+    if (filesBusy() || m_editor->exporting() || m_batch->running() || compressing(path)) { m_toasts->show(ToastHost::Info, QStringLiteral("Renommage en attente"), QStringLiteral("Attendez la fin du traitement en cours.")); return; }
     // The editor holds the file open; it lets go for the time of the rename and opens the clip again after.
-    if (m_pages->currentWidget() == m_editor && m_editor->clipPath() == path) { m_reopenAfterRename = path; m_editor->suspend(); }
-    m_renaming = path; m_cache->setActive(false);
+    // Left a moment ago, the clip may still be closing behind the interface: it is free before it is renamed.
+    if (m_editor->clipPath() == path) { if (m_pages->currentWidget() == m_editor) m_reopenAfterRename = path; m_editor->suspend(); }
+    m_renaming = path; m_library->releasePreview(); m_cache->setActive(false);
     auto analyses = m_editor->pendingAnalyses(); auto preview = m_cache->pending();
     m_rename->setFuture(QtConcurrent::run([path, name, analyses, preview]() mutable {
         for (auto& task : analyses) task.waitForFinished();
@@ -691,10 +1077,15 @@ bool MainWindow::warnShared(const QStringList& paths, bool copied) {
     QStringList heavy;
     for (const auto& path : paths.mid(0, 30)) if (!isImageFile(path)) if (const auto codec = videoCodecOf(path); !codec.isEmpty() && codec != QLatin1String("h264")) heavy.append(path);
     if (heavy.isEmpty()) return false;
-    const bool one = heavy.size() == 1; const auto format = videoCodecOf(heavy.first()) == QLatin1String("av1") ? QStringLiteral("AV1") : QStringLiteral("HEVC");
-    m_toasts->show(ToastHost::Warn, one ? QStringLiteral("Ce clip est en %1").arg(format) : QStringLiteral("%1 clips ne sont pas en H.264").arg(heavy.size()),
-        (copied ? QStringLiteral("Copié. ") : QString()) + QStringLiteral("Sur Discord mobile, ou sans l'accélération matérielle, %1 pas dans la conversation. Une copie en H.264 se lit partout.").arg(one ? QStringLiteral("il ne se lira") : QStringLiteral("ils ne se liront")),
-        {{one ? QStringLiteral("Compresser pour Discord") : QStringLiteral("Les compresser pour Discord"), [this, heavy] { openCompressor(heavy, CompressorDialog::Discord); }}}, QStringLiteral("share"), true);
+    const bool one = heavy.size() == 1;
+    // Each clip concerned is named, with its format: among several clips sent at once, the warning says which. It does not stay on screen.
+    const auto formatOf = [](const QString& path) { const auto codec = videoCodecOf(path); return codec == QLatin1String("av1") ? QStringLiteral("AV1") : codec == QLatin1String("hevc") ? QStringLiteral("HEVC") : codec.toUpper(); };
+    const QFontMetrics metrics(uiFont(12)); QStringList lines;
+    for (const auto& path : heavy.mid(0, 4)) { const auto format = formatOf(path); lines.append(QStringLiteral("• %1 · %2").arg(metrics.elidedText(QFileInfo(path).completeBaseName(), Qt::ElideMiddle, 214), format)); }
+    if (heavy.size() > 4) lines.append(heavy.size() == 5 ? QStringLiteral("et 1 autre") : QStringLiteral("et %1 autres").arg(heavy.size() - 4));
+    const auto title = !one ? QStringLiteral("%1 clips ne sont pas en H.264").arg(heavy.size()) : paths.size() > 1 ? QStringLiteral("Un clip de la sélection est en %1").arg(formatOf(heavy.first())) : QStringLiteral("Ce clip est en %1").arg(formatOf(heavy.first()));
+    m_toasts->show(ToastHost::Warn, title, lines.join(QLatin1Char('\n')) + QStringLiteral("\n\n") + (copied ? QStringLiteral("Copié. ") : QString()) + QStringLiteral("Sur Discord mobile, ou sans l'accélération matérielle, %1 pas dans la conversation. Une copie en H.264 se lit partout.").arg(one ? QStringLiteral("il ne se lira") : QStringLiteral("ils ne se liront")),
+        {{one ? QStringLiteral("Compresser pour Discord") : QStringLiteral("Les compresser pour Discord"), [this, heavy] { openCompressor(heavy, CompressorDialog::Discord); }}}, QStringLiteral("share"), false, 15000);
     return true;
 }
 void MainWindow::copyFiles(const QStringList& paths) {
@@ -716,14 +1107,22 @@ void MainWindow::revealFile(const QString& path) {
     QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
 }
 void MainWindow::openClip(const QString& path) {
-    if (path.isEmpty() || m_trash->isRunning() || m_rename->isRunning() || m_editor->exporting()) return;
+    if (path.isEmpty() || filesBusy() || m_editor->exporting()) return;
     if (!QFileInfo(path).isFile()) { m_toasts->show(ToastHost::Warn, QStringLiteral("Clip introuvable"), QStringLiteral("Le fichier a été déplacé ou supprimé.")); refreshLibrary(); return; }
     // The clip opens with the usual levels of its game.
-    const auto game = gameOf(path); m_editor->setDefaultMix(mixForClip(path));
-    m_fresh.remove(path); setPage(Editor); m_editor->openClip(path); m_editor->setGame(game);
+    const auto game = gameOf(path); m_editor->setDefaultMix(mixForClip(path)); m_editor->setLighten(m_saved.editorLighten);
+    const auto* review=m_library->review();
+    const bool carry=review->ready() && review->path()==path && m_pages->currentWidget()==m_library;
+    const auto position=carry?review->position():0;
+    const bool trim=carry && review->trimmed();
+    const auto edit=review->edit();
+    const bool draft=trim && m_editor->hasDraft(QFileInfo(path).absoluteFilePath());
+    m_fresh.remove(path); setPage(Editor); m_editor->setMarks(m_marks.value(path));m_editor->setMarkLabels(m_markLabels.value(path)); m_editor->openClip(path); m_editor->setGame(game);
+    if(carry) m_editor->startFromLibrary(position,edit.startMs,trim && !draft?edit.endMs:0);
+    if(draft) m_toasts->show(ToastHost::Info,QStringLiteral("Brouillon retrouvé"),QStringLiteral("Votre montage a été conservé. La coupe rapide reste disponible dans la bibliothèque."));
 }
 void MainWindow::viewImages(const QStringList& playlist, int index) {
-    if (playlist.isEmpty() || index < 0 || index >= playlist.size() || m_trash->isRunning() || m_rename->isRunning()) return;
+    if (playlist.isEmpty() || index < 0 || index >= playlist.size() || filesBusy()) return;
     if (!QFileInfo(playlist[index]).isFile()) { m_toasts->show(ToastHost::Warn, QStringLiteral("Screenshot introuvable"), QStringLiteral("Le fichier a été déplacé ou supprimé.")); refreshScreenshots(); return; }
     if (!m_imageViewer) {
         m_imageViewer = new ImageViewer(this);
@@ -736,7 +1135,7 @@ void MainWindow::viewImages(const QStringList& playlist, int index) {
     m_imageViewer->open(playlist, index);
 }
 void MainWindow::refreshScreenshots() {
-    const auto directory = screenshotsDirectory(m_config.libraryPath); m_shots->setLibraryPath(directory);
+    const auto directory = screenshotsDirectory(m_saved.libraryPath); m_shots->setLibraryPath(directory);
     if (m_imageScan->isRunning()) { m_imageRescanPending = true; return; }
     m_imageScan->setFuture(QtConcurrent::run([directory] { return scanImages(directory); }));
 }
@@ -746,12 +1145,65 @@ void MainWindow::rebuildScreenshots() {
     m_shots->setItems(items, m_config.discordLimitBytes); rebuildRail();
 }
 void MainWindow::openScreenshot(QString path) {
-    if (path.isEmpty() || m_trash->isRunning() || m_rename->isRunning()) return;
+    if (path.isEmpty() || filesBusy()) return;
     if (!QFileInfo(path).isFile()) { m_toasts->show(ToastHost::Warn, QStringLiteral("Screenshot introuvable"), QStringLiteral("Le fichier a été déplacé ou supprimé.")); refreshScreenshots(); return; }
     if (m_freshShots.remove(path)) rebuildScreenshots();
     setPage(ScreenshotView); m_shotEditor->openImage(path); m_shotEditor->setGame(gameOf(path));
 }
-void MainWindow::armShortcuts() { m_shortcutsArmed = true; bindScreenshotHotkey(true); bindRecordHotkey(true); }
+void MainWindow::armShortcuts() { m_shortcutsArmed = true; bindScreenshotHotkey(true); bindRecordHotkey(true); bindMarkHotkey(true); bindRegionHotkey(); }
+void MainWindow::bindMarkHotkey(bool announce) {
+    if (!m_shortcutsArmed) return;
+    QString error;
+    if (!m_markHotkey->bind(QKeySequence::fromString(m_saved.bookmarkHotkey, QKeySequence::PortableText), error)) {
+        qWarning("Signets : raccourci %s indisponible : %s", qUtf8Printable(m_saved.bookmarkHotkey), qUtf8Printable(error));
+        if (announce) m_toasts->show(ToastHost::Warn, QStringLiteral("Raccourci des signets indisponible"), error, {{QStringLiteral("Voir les réglages"), [this] { m_settings->showTab(0); setPage(Settings); }}});
+    }
+}
+void MainWindow::noteMark() {
+    // Nothing is being kept: there is no clip to come for this moment to be in.
+    if (!m_replay->replaying() && !m_replay->recording()) return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // A key held, or pressed twice in a breath, sets one bookmark.
+    if (!m_markTimes.isEmpty() && now - m_markTimes.last() < 500) return;
+    m_markTimes.append(now); while (m_markTimes.size() > 500) m_markTimes.removeFirst();
+    playClipSavedSound(QStringLiteral("beep"), m_saved.clipSavedSoundVolume);
+    qInfo("Signets : un signet posé.");
+}
+void MainWindow::keepMarks(const QString& path, qint64 startedAt, qint64 endedAt) {
+    if (path.isEmpty()) return;
+    QList<qint64> marks; for (const auto time : std::as_const(m_markTimes)) if (time >= startedAt && time <= endedAt) marks.append(time - startedAt);
+    if (marks.isEmpty()) return;
+    m_marks.insert(path, marks); saveMarks(); qInfo("Signets : %lld gardé(s) avec %s.", qlonglong(marks.size()), qUtf8Printable(QFileInfo(path).fileName()));
+}
+void MainWindow::loadMarks() {
+    QFile file(QDir(m_configDirectory).filePath(QStringLiteral("clip-marks.json"))); if (!file.open(QIODevice::ReadOnly) || file.size() > 8 * 1024 * 1024) return;
+    const auto doc=QJsonDocument::fromJson(file.readAll()).object();
+    for(const auto& item:doc.value("protected").toArray())if(!item.toString().isEmpty())m_protected.insert(item.toString());
+    const auto clips=doc.value("clips").toObject();
+    const auto labels=doc.value("labels").toObject();
+    for(auto clip=labels.begin();clip!=labels.end();++clip) {
+        const auto entries=clip.value().toObject();
+        for(auto it=entries.begin();it!=entries.end();++it)m_markLabels[clip.key()][it.key().toLongLong()]=it.value().toString().left(100);
+    }
+    for (auto clip = clips.begin(); clip != clips.end(); ++clip) { QList<qint64> marks; for (const auto& value : clip.value().toArray()) marks.append(qint64(value.toDouble())); if (!marks.isEmpty()) m_marks.insert(clip.key(), marks.mid(0, 200)); }
+}
+bool MainWindow::saveMarks() {
+    QJsonObject clips; for (auto clip = m_marks.cbegin(); clip != m_marks.cend(); ++clip) { QJsonArray marks; for (const auto mark : clip.value()) marks.append(double(mark)); clips.insert(clip.key(), marks); }
+    QSaveFile file(QDir(m_configDirectory).filePath(QStringLiteral("clip-marks.json"))); if (!file.open(QIODevice::WriteOnly)) return false;
+    QJsonObject labels;
+    for(auto clip=m_markLabels.cbegin();clip!=m_markLabels.cend();++clip){
+        QJsonObject entries;
+        for(auto it=clip.value().cbegin();it!=clip.value().cend();++it)if(!it.value().isEmpty())entries.insert(QString::number(it.key()),it.value());
+        if(!entries.isEmpty())labels.insert(clip.key(),entries);
+    }
+    const auto data=QJsonDocument(QJsonObject{{"version", 3},{"clips", clips},{"labels",labels},
+        {"protected",QJsonArray::fromStringList(m_protected.values())}}).toJson(QJsonDocument::Compact);
+    return data.size()<=8*1024*1024 && file.write(data)==data.size() && file.commit();
+}
+void MainWindow::announceLabSettings() {
+    m_toasts->show(ToastHost::Info, QStringLiteral("Bienvenue dans Clipsapp Lab"),
+        QStringLiteral("Les réglages de Clipsapp ont été repris. Les prochains changements resteront propres à Lab."), {}, {}, true);
+}
 void MainWindow::bindRecordHotkey(bool announce) {
     if (!m_shortcutsArmed) return;
     QString error;
@@ -761,7 +1213,7 @@ void MainWindow::bindRecordHotkey(bool announce) {
     }
 }
 void MainWindow::toggleRecording() {
-    if (m_replay->recording()) { m_replay->stopRecording(); updateCapture(); return; }
+    if (m_replay->recording()) { m_recordStopAskedAt = QDateTime::currentMSecsSinceEpoch(); m_replay->stopRecording(); updateCapture(); return; }
     QString error;
     switch (m_replay->state()) {
     case ReplayEngine::State::Running: if (!m_replay->startRecording(error)) m_toasts->show(ToastHost::Error, QStringLiteral("L'enregistrement n'a pas démarré"), error); break;
@@ -784,17 +1236,66 @@ void MainWindow::bindScreenshotHotkey(bool announce) {
         if (announce) m_toasts->show(ToastHost::Warn, QStringLiteral("Raccourci des screenshots indisponible"), error, {{QStringLiteral("Voir les réglages"), [this] { m_settings->showTab(0); setPage(Settings); }}});
     }
 }
-void MainWindow::takeScreenshot() {
+void MainWindow::bindRegionHotkey() {
+    if (!m_shortcutsArmed) return;
+    QString error;
+    const auto key = QKeySequence::fromString(m_saved.regionHotkey, QKeySequence::PortableText);
+    if ((!m_saved.regionHotkey.isEmpty() && (key.count()!=1 || !windowsVirtualKey(key[0]))) || !m_regionHotkey->bind(key, error)) {
+        const auto info = QStringLiteral("%1 est indisponible. Libérez la touche dans Windows ou dans les autres applications, puis réessayez, ou choisissez une autre touche.").arg(m_saved.regionHotkey == QStringLiteral("Print") ? QStringLiteral("Impr. écran") : m_saved.regionHotkey);
+        m_settings->regionAvailability(info);
+        m_toasts->show(ToastHost::Warn, QStringLiteral("Capture de zone"), info);
+    } else m_settings->regionAvailability({});
+}
+void MainWindow::captureRegion() {
 #ifdef Q_OS_WIN
-    if (m_shotTask->isRunning() || !m_saved.activeProfile()) return;
+    if (m_regionOverlay || m_shotTask->isRunning() || !m_saved.activeProfile()) return;
+    auto* screen = QGuiApplication::screenAt(QCursor::pos());
+    if (!screen) screen = QGuiApplication::primaryScreen();
+    if (m_captureNotice) m_captureNotice->close();
+    const auto frozen = screen ? screen->grabWindow(0).toImage() : QImage();
+    if (frozen.isNull()) {
+        m_toasts->show(ToastHost::Warn, QStringLiteral("Capture de zone indisponible"), QStringLiteral("Impossible de lire cet écran. Essayez le mode fenêtré sans bordure."));
+        return;
+    }
     const auto& active = *m_saved.activeProfile();
+    auto game = active.gameName.trimmed();
+    if (game.isEmpty() && active.detectGame) {
+        const auto monitors = windowsMonitors();
+        for (const auto& monitor : monitors) {
+            if (monitor.device.compare(screen->name(), Qt::CaseInsensitive) != 0) continue;
+            game = detectCapturedGame(monitorTargetId(monitor));
+            break;
+        }
+    }
+    if (game.isEmpty()) game = active.name;
+    const auto place = categoryFolder(screenshotsDirectory(m_saved.libraryPath), game);
+    auto* overlay = new RegionCapture(frozen, screen); m_regionOverlay = overlay;
+    connect(this,&QObject::destroyed,overlay,&QWidget::close);
+    connect(overlay,&RegionCapture::selected,this,[this,place](const QImage& image){
+        const auto path = QDir(place).filePath(capturedFileName(QFileInfo(place).fileName(),QStringLiteral("png")));
+        m_shotLabel.clear();
+        m_shotTask->setFuture(QtConcurrent::run([image,place,path]{
+            QSaveFile file(path);
+            if (image.isNull() || !QDir().mkpath(place) || !file.open(QIODevice::WriteOnly) || !image.save(&file,"PNG") || !file.commit())
+                return QStringLiteral("!Impossible d'enregistrer la zone sélectionnée dans ") + QDir::toNativeSeparators(place);
+            return path;
+        }));
+    });
+    overlay->show(); overlay->raise(); overlay->activateWindow();
+#endif
+}
+void MainWindow::takeScreenshot(bool wholeScreen) {
+#ifdef Q_OS_WIN
+    if (m_regionOverlay || m_shotTask->isRunning() || !m_saved.activeProfile()) return;
+    const auto& active = *m_saved.activeProfile();
+    if (m_captureNotice) m_captureNotice->close();
     // What the replay captures; a window that is not open gives way to the main screen.
-    const auto target = active.video.targetId; const auto* screen = mainScreen(); const auto fallback = screen ? screen->id : QString();
+    const auto target = wholeScreen ? QString() : active.video.targetId; const auto* screen = mainScreen(); const auto fallback = screen ? screen->id : QString();
     if (target.isEmpty() && fallback.isEmpty()) { m_toasts->show(ToastHost::Warn, QStringLiteral("Aucun écran à prendre"), QStringLiteral("Choisissez l'écran ou la fenêtre dans Réglages › Capture.")); return; }
     // Named and filed like the clips: the game set in the profile, or the one in front.
     auto game = active.gameName.trimmed(); if (game.isEmpty() && active.detectGame) game = detectCapturedGame(target.isEmpty() ? fallback : target);
     if (game.isEmpty()) game = active.name;
-    const auto folder = safeGameFolder(game); const auto path = QDir(QDir(screenshotsDirectory(m_saved.libraryPath)).filePath(folder)).filePath(capturedFileName(folder, QStringLiteral("png")));
+    const auto place = categoryFolder(screenshotsDirectory(m_saved.libraryPath), game); const auto folder = QFileInfo(place).fileName(); const auto path = QDir(place).filePath(capturedFileName(folder, QStringLiteral("png")));
     const bool cursor = active.video.captureCursor; m_shotLabel.clear();
     m_shotTask->setFuture(QtConcurrent::run([target, fallback, cursor, path] {
         QString error; QImage image = target.isEmpty() ? QImage() : captureScreenImage(target, cursor, error);
@@ -808,7 +1309,7 @@ void MainWindow::takeScreenshot() {
 #endif
 }
 void MainWindow::screenshotFromClip(const QString& path, qint64 positionMs, const QRect& crop) {
-    if (m_shotTask->isRunning()) { m_toasts->show(ToastHost::Info, QStringLiteral("Un instant"), QStringLiteral("Le screenshot précédent est en cours d'enregistrement.")); return; }
+    if (m_regionOverlay || m_shotTask->isRunning()) { m_toasts->show(ToastHost::Info, QStringLiteral("Un instant"), QStringLiteral("Le screenshot précédent est en cours d'enregistrement.")); return; }
     // Filed with the game of the clip; a clip without one leaves its pictures at the top of the folder.
     const auto game = gameOf(path); const auto folder = safeGameFolder(game.isEmpty() ? QFileInfo(path).completeBaseName() : game);
     const QDir root(screenshotsDirectory(m_saved.libraryPath)); const auto target = (game.isEmpty() ? root : QDir(root.filePath(folder))).filePath(capturedFileName(folder, QStringLiteral("png")));
@@ -817,6 +1318,8 @@ void MainWindow::screenshotFromClip(const QString& path, qint64 positionMs, cons
     m_shotTask->setFuture(QtConcurrent::run([path, positionMs, crop, target] {
         try {
             std::atomic_bool stop{false}; ClipReader reader(path, false);
+            // The image as the clip holds it, pixel for pixel: left to itself, the reader hands out the light image of an editing preview, 1280 × 720 at most.
+            reader.setFrameOutput({reader.info().size, {}, false});
             const auto time = std::clamp<qint64>(positionMs, 0, std::max<qint64>(0, reader.info().durationMs - 1)); reader.seek(time); reader.readUntil(time + 1, stop, true);
             auto image = reader.frameAt(time); if (image.isNull()) return QStringLiteral("!Cette image du clip n'a pas pu être lue.");
             if (crop.isValid() && crop != image.rect()) image = image.copy(crop.intersected(image.rect()));
@@ -824,6 +1327,48 @@ void MainWindow::screenshotFromClip(const QString& path, qint64 positionMs, cons
             return target;
         } catch (const std::exception& error) { return QStringLiteral("!") + QString::fromUtf8(error.what()); }
     }));
+}
+void MainWindow::notifyCapture(const QString& title,const QString& detail) {
+    if (!m_saved.clipSavedNotification || isActiveWindow()) return;
+    if (!m_saved.studioNotification) {
+        if (QSystemTrayIcon::isSystemTrayAvailable()) {
+            m_tray->show(); m_tray->showMessage(title,detail,QSystemTrayIcon::NoIcon,3000);
+        }
+        return;
+    }
+    // One static, non-interactive window per event. No polling, game hook or animation.
+    class Notice final : public QWidget {
+        QString heading, subtitle;
+    public:
+        Notice(QWidget* parent,QString title,QString detail)
+          : QWidget(parent,Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
+                           Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput),
+            heading(title), subtitle(detail) {
+            setObjectName("studio-notice"); setFixedSize(342,76);
+            setAttribute(Qt::WA_ShowWithoutActivating); setAttribute(Qt::WA_TransparentForMouseEvents);
+            setAttribute(Qt::WA_QuitOnClose,false); setAttribute(Qt::WA_DeleteOnClose);
+        }
+        void paintEvent(QPaintEvent*) override {
+            QPainter p(this); p.setRenderHint(QPainter::Antialiasing);
+            p.fillRect(rect(),tk::raised); p.fillRect(0,0,4,height(),tk::accent);
+            paintLogo(p,QRectF(18,21,34,34));
+            p.setFont(uiFont(15,QFont::DemiBold)); p.setPen(tk::text);
+            p.drawText(65,32,p.fontMetrics().elidedText(heading,Qt::ElideRight,260));
+            p.setFont(uiFont(13)); p.setPen(tk::text2);
+            p.drawText(65,54,p.fontMetrics().elidedText(subtitle,Qt::ElideMiddle,260));
+        }
+    };
+    if (m_captureNotice) m_captureNotice->close();
+    auto* screen=QGuiApplication::screenAt(QCursor::pos());
+    if (!screen) screen=QGuiApplication::primaryScreen();
+    if (!screen) return;
+    auto* notice=new Notice(nullptr,title,detail); m_captureNotice=notice;
+    connect(this,&QObject::destroyed,notice,&QWidget::close);
+    const QRect room=screen->availableGeometry();
+    notice->setScreen(screen);
+    notice->move(room.right()-notice->width()-22,room.bottom()-notice->height()-22);
+    notice->show();
+    QTimer::singleShot(3000,notice,&QWidget::close);
 }
 void MainWindow::screenshotDone() {
     const auto result = m_shotTask->result();
@@ -834,15 +1379,22 @@ void MainWindow::screenshotDone() {
     qInfo("Screenshot enregistré dans %s.", qUtf8Printable(result));
     if (!m_shotLabel.isEmpty()) { QString error; m_labels.setGame(result, std::exchange(m_shotLabel, QString()), error); }
     if (m_saved.screenshotSound) playClipSavedSound(m_saved.screenshotSoundId, m_saved.screenshotSoundVolume);
-    // In a game, the notification of the system is what is seen.
-    if (m_saved.clipSavedNotification && QSystemTrayIcon::isSystemTrayAvailable() && !isActiveWindow()) { m_tray->show(); m_tray->showMessage(QStringLiteral("Screenshot enregistré"), QFileInfo(result).completeBaseName(), QSystemTrayIcon::NoIcon, 3000); }
-    m_freshShots.insert(result); refreshScreenshots();
+    notifyCapture(QStringLiteral("Screenshot enregistré"), QFileInfo(result).completeBaseName());
+    m_freshShots.insert(result);
+    if (m_pages->currentWidget()==m_shots && m_shots->selectedPaths().size()<2)
+        m_selectShotsAfterScan={result};
+    refreshScreenshots();
     const auto size = QImageReader(result).size();
     m_toasts->show(ToastHost::Ok, QStringLiteral("Screenshot enregistré"), QStringLiteral("%1 · %2 × %3").arg(QFileInfo(result).completeBaseName()).arg(size.width()).arg(size.height()),
-        {{QStringLiteral("Ouvrir"), [this, result] { openScreenshot(result); }}, {QStringLiteral("Voir les screenshots"), [this] { setPage(Screenshots); }}}, QStringLiteral("camera"));
+        {{QStringLiteral("Ouvrir"), [this, result] { openScreenshot(result); }},
+         {QStringLiteral("Voir dans le dossier"), [this,result] { revealFile(result); }},
+         {QStringLiteral("Galerie"), [this,result] {
+             setPage(Screenshots);
+             if (!m_shots->revealFile(result)) { m_selectShotsAfterScan={result}; refreshScreenshots(); }
+         }}}, QStringLiteral("camera"));
 }
 void MainWindow::viewClips(const QStringList& playlist, int index, bool fromEditor) {
-    if (playlist.isEmpty() || index < 0 || index >= playlist.size() || m_trash->isRunning() || m_rename->isRunning()) return;
+    if (playlist.isEmpty() || index < 0 || index >= playlist.size() || filesBusy()) return;
     if (!QFileInfo(playlist[index]).isFile()) { m_toasts->show(ToastHost::Warn, QStringLiteral("Clip introuvable"), QStringLiteral("Le fichier a été déplacé ou supprimé.")); refreshLibrary(); return; }
     if (!m_viewer) {
         m_viewer = new ClipViewer(this); m_viewer->setVolume(m_saved.playbackVolume); m_viewer->setDefaultMix(m_saved.defaultMix); m_viewer->setMixLookup([this](const QString& path) { return mixForClip(path); });
@@ -850,6 +1402,7 @@ void MainWindow::viewClips(const QStringList& playlist, int index, bool fromEdit
         // Back from the full screen, the editor is where the viewing stopped.
         connect(m_viewer, &ClipViewer::closed, this, [this](const QString& path, qint64 position) {
             if (m_pages->currentWidget() == m_editor && m_editor->clipPath() == path) m_editor->showPosition(position);
+            if (m_pages->currentWidget()==m_library && m_library->review()->path()==path) m_library->review()->follow(position);
             // The level chosen while watching is the one the next viewing starts with.
             if (m_viewer->volume() == m_saved.playbackVolume) return;
             m_config.playbackVolume = m_saved.playbackVolume = m_viewer->volume();
@@ -860,7 +1413,12 @@ void MainWindow::viewClips(const QStringList& playlist, int index, bool fromEdit
         });
     }
     if (fromEditor) { if (!m_editor->ready()) return; m_editor->pausePlayback(); m_viewer->open(playlist, index, m_editor->currentEdit(), m_editor->position()); }
-    else m_viewer->open(playlist, index);
+    else {
+        auto* review=m_library->review();
+        review->pause();
+        if(review->ready() && review->path()==playlist[index]) m_viewer->open(playlist,index,review->edit(),review->position());
+        else m_viewer->open(playlist,index);
+    }
 }
 void MainWindow::followUpdates(const QString& repository, const QUrl& feed) {
     if (feed.isValid()) m_updates->setFeed(feed); else m_updates->setRepository(repository);
@@ -869,21 +1427,28 @@ void MainWindow::followUpdates(const QString& repository, const QUrl& feed) {
     if (m_updates->enabled() && m_saved.checkUpdates && !m_firstLaunch) QTimer::singleShot(feed.isValid() ? 0 : 4000, m_updates, [this] { m_updates->check(); });
 }
 void MainWindow::announceUpdated(const QString& previousVersion) {
-    // Once the window is on screen: what the version just installed brings, alone.
-    QTimer::singleShot(800, this, [this, previousVersion] {
-        const auto releases = bundledChangelog(); int index = -1;
-        for (int at = 0; at < releases.size(); ++at) if (releases[at].version == QStringLiteral(CLIPSAPP_VERSION)) index = at;
-        if (index < 0 || !isVisible() || findChild<QDialog*>("whats-new")) { m_toasts->show(ToastHost::Ok, QStringLiteral("Clipsapp est à jour"), QStringLiteral("Version %1 installée, à la place de la %2.").arg(QStringLiteral(CLIPSAPP_VERSION), previousVersion)); return; }
-        WhatsNewDialog dialog(this, {releases[index]}, 0, QStringLiteral(CLIPSAPP_VERSION), previousVersion, m_updates->repository()); dialog.exec();
+    QTimer::singleShot(800,this,[this,previousVersion]{
+        if(isVisible() && m_pages->currentWidget()==m_library)openJournal(previousVersion);
+        else m_toasts->show(ToastHost::Ok,"Clipsapp est à jour",QString("Version %1 installée").arg(CLIPSAPP_VERSION),
+            {{"Voir les nouveautés",[this,previousVersion]{openJournal(previousVersion);}}});
     });
 }
 void MainWindow::showChangelog() {
-    if (findChild<QDialog*>("whats-new")) return;
-    const auto releases = bundledChangelog();
-    if (releases.isEmpty()) { m_toasts->show(ToastHost::Info, QStringLiteral("Version %1").arg(CLIPSAPP_VERSION), QStringLiteral("Le journal des versions n'est pas disponible dans cette copie.")); return; }
-    // Open on the version in use; a build newer than its journal opens on the latest notes.
-    int index = 0; for (int at = 0; at < releases.size(); ++at) if (releases[at].version == QStringLiteral(CLIPSAPP_VERSION)) index = at;
-    WhatsNewDialog dialog(this, releases, index, QStringLiteral(CLIPSAPP_VERSION), {}, m_updates->repository()); dialog.exec();
+    if(m_pages->currentWidget()==m_journal){setPage(m_previousPage);return;}
+    openJournal({});
+}
+void MainWindow::openJournal(QString previous) {
+    if(m_pages->currentWidget()==m_onboarding)return;
+    const auto current=Page(m_pages->currentIndex());
+    if(current!=Journal)m_previousPage=current==Editor?Library:current==ScreenshotView?Screenshots:current;
+    // The local cover reuses a cached thumbnail. Never decode or bundle private footage for this page.
+    QImage cover;
+    for(const auto& clip:m_clips){
+        const auto* cached=m_cache->preview(ThumbnailCache::keyFor(clip.path,clip.size,clip.modified));
+        if(cached && !cached->image.isNull()){cover=cached->image;break;}
+    }
+    m_journal->openInstalled(cover,previous);
+    setPage(Journal);
 }
 void MainWindow::refreshUpdateButton() {
     using State = UpdateService::State; const auto state = m_updates->state(); const auto version = m_updates->info().version.toString();
@@ -938,7 +1503,7 @@ void MainWindow::showUpdate() {
 }
 void MainWindow::installUpdate() {
     // Nothing is replaced while files are being written or settings wait for an answer: the restart must have nothing to ask.
-    if (m_trash->isRunning() || m_rename->isRunning()) { m_toasts->show(ToastHost::Info, QStringLiteral("Un instant"), QStringLiteral("Des fichiers sont en cours de traitement.")); return; }
+    if (filesBusy()) { m_toasts->show(ToastHost::Info, QStringLiteral("Un instant"), QStringLiteral("Des fichiers sont en cours de traitement.")); return; }
     if (m_batch->running() || m_compress->busy() || m_editor->exporting()) { m_toasts->show(ToastHost::Warn, QStringLiteral("Mise à jour reportée"), QStringLiteral("Un export ou une compression est en cours. Relancez l'installation quand il sera terminé.")); return; }
     if (dirty()) { m_toasts->show(ToastHost::Warn, QStringLiteral("Mise à jour reportée"), QStringLiteral("Des réglages ne sont pas enregistrés. Enregistrez-les ou annulez-les, puis relancez l'installation.")); return; }
     QString error; if (!m_updates->install(error)) { m_toasts->show(ToastHost::Error, QStringLiteral("Mise à jour non installée"), error); return; }
@@ -1008,7 +1573,7 @@ QString MainWindow::gameOf(const QString& path) const {
     QString game; for (const auto* list : {&m_clips, &m_images}) for (const auto& entry : *list) if (entry.path == path) game = entry.game;
     // Not listed yet: its classification, or the folder it lies in under its kind.
     if (game.isEmpty()) {
-        const auto root = isImageFile(path) ? screenshotsDirectory(m_config.libraryPath) : m_config.libraryPath;
+        const auto root = isImageFile(path) ? screenshotsDirectory(m_saved.libraryPath) : m_saved.libraryPath;
         const auto parts = QDir(root).relativeFilePath(path).split('/');
         game = m_labels.gameFor(path, parts.size() > 1 && parts.first() != QStringLiteral("..") ? parts.first() : QString());
     }
@@ -1044,7 +1609,7 @@ void MainWindow::manageLoginStart(const QString& location) {
 bool MainWindow::startInTray() {
     // Asked to show itself in front at the opening of the session, it does.
     if (m_firstLaunch || m_saved.launchVisible || !m_saved.closeToTray || !QSystemTrayIcon::isSystemTrayAvailable()) return false;
-    m_trayStart = true; refreshTray(); return true;
+    m_trayStart = true; refreshTray(); m_replay->setWindowMode(CaptureWindow::Tray); return true;
 }
 void MainWindow::beginAutoReplay(bool atLogin) {
     m_autoArmed = true; m_auto.setMode(m_saved.autoReplay); m_autoWatch->start();
@@ -1071,20 +1636,42 @@ void MainWindow::refreshTray() {
     const bool recording = m_replay->recording();
     m_trayRecord->setText(recording ? QStringLiteral("Arrêter l'enregistrement") : QStringLiteral("Démarrer un enregistrement"));
     m_trayRecord->setEnabled(recording || (state != ReplayEngine::State::Stopping && m_pages->currentWidget() != m_onboarding && ReplayEngine::supported()));
-    m_tray->setToolTip(recording && replaying ? QStringLiteral("Clipsapp · replay et enregistrement en cours") : recording ? QStringLiteral("Clipsapp · enregistrement en cours") : replaying ? QStringLiteral("Clipsapp · replay en cours") : QStringLiteral("Clipsapp · replay arrêté"));
+    // Written only when it changes: this is asked twice a second while the capture runs, and each writing goes to Windows.
+    const auto tip = appName() + (recording && replaying ? QStringLiteral(" · replay et enregistrement en cours") : recording ? QStringLiteral(" · enregistrement en cours") : replaying ? QStringLiteral(" · replay en cours") : QStringLiteral(" · replay arrêté"));
+    if (m_tray->toolTip() != tip) m_tray->setToolTip(tip);
     // The icon is there from the moment the window is on screen, since the window may then hide
     // behind it. Otherwise it only comes with the notification of a saved clip.
     if (m_saved.closeToTray && QSystemTrayIcon::isSystemTrayAvailable() && !testAttribute(Qt::WA_DontShowOnScreen)) { if (isVisible() || m_trayStart) m_tray->show(); }
     else if (!m_saved.clipSavedNotification) m_tray->hide();
 }
-void MainWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event); refreshTray(); }
+// The bar of the replay was left as it was while the window was hidden: it is brought up to date.
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    if(!m_rail) return;
+    m_rail->setFixedWidth(90);
+    if(m_pages && (m_pages->currentWidget()==m_editor || m_pages->currentWidget()==m_shotEditor))m_rail->setVisible(width()>=1360);
+    for(auto* item:{m_clipsNav,m_shotsNav,m_compressNav,m_settingsNav})nav(item)->stretch(false);
+}
+void MainWindow::showEvent(QShowEvent* event) {
+    QMainWindow::showEvent(event);
+    m_replay->setWindowMode(isMinimized() ? CaptureWindow::Minimized : CaptureWindow::Visible);
+    m_cache->setBackground(isMinimized()); updateCapture();
+}
+void MainWindow::hideEvent(QHideEvent* event) {
+    m_library->releasePreview();
+    m_cache->setBackground(true); QMainWindow::hideEvent(event);
+    m_replay->setWindowMode(!isHidden() && isMinimized() ? CaptureWindow::Minimized :
+        m_tray->isVisible() && m_saved.closeToTray ? CaptureWindow::Tray : CaptureWindow::Hidden);
+}
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if(m_pendingTrash)m_pendingTrash->close();
     // Closing the window leaves the replay running behind the notification area. Only "Quitter",
     // in the menu of its icon, or an update being installed, ends the application from there.
     // The welcome page is not left that way: a first launch that is closed starts again.
     const bool quitting = std::exchange(m_quitting, false) || m_relaunch;
     if (!quitting && !m_firstLaunch && m_saved.closeToTray && m_tray->isVisible()) {
         event->ignore(); if (m_editor->ready()) m_editor->pausePlayback(); hide();
+        m_replay->setWindowMode(CaptureWindow::Tray);
         if (!m_saved.trayNoticeShown) {
             m_tray->showMessage(QStringLiteral("Clipsapp reste ouvert"), QStringLiteral("Le replay continue ici, près de l'horloge. Pour fermer l'application : clic droit sur l'icône, puis Quitter."), QSystemTrayIcon::NoIcon, 8000);
             m_saved.trayNoticeShown = m_config.trayNoticeShown = true; m_settings->setSaved(m_saved);
@@ -1093,8 +1680,8 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         return;
     }
     // Asked to quit from its icon, a hidden window comes back only if it has something to say.
-    if (isHidden() && (m_trash->isRunning() || m_rename->isRunning() || m_batch->running() || m_compress->busy() || dirty())) surface();
-    if (m_trash->isRunning() || m_rename->isRunning()) { m_toasts->show(ToastHost::Info, QStringLiteral("Un instant"), QStringLiteral("Des fichiers sont en cours de traitement.")); event->ignore(); return; }
+    if (isHidden() && (filesBusy() || m_batch->running() || m_compress->busy() || dirty())) surface();
+    if (filesBusy()) { m_toasts->show(ToastHost::Info, QStringLiteral("Un instant"), QStringLiteral("Des fichiers sont en cours de traitement.")); event->ignore(); return; }
     if (m_compress->busy() && choose(this, "quit-compress-prompt", QStringLiteral("Une compression est en cours"), QStringLiteral("Quitter l'arrête. Les clips déjà compressés le restent ; celui en cours garde son original."), {QStringLiteral("Continuer"), QStringLiteral("Quitter quand même")}, -1, 0) != 1) { event->ignore(); return; }
     if (m_batch->running() && choose(this, "quit-batch-prompt", QStringLiteral("Une copie Discord est en cours"), QStringLiteral("Quitter l'arrête, et les copies temporaires sont effacées."), {QStringLiteral("Continuer le lot"), QStringLiteral("Quitter quand même")}, -1, 0) != 1) { event->ignore(); return; }
     if (dirty()) {
@@ -1123,7 +1710,7 @@ void MainWindow::startCapture(ReplayEngine::Purpose purpose) {
     if (state == ReplayEngine::State::Starting || state == ReplayEngine::State::Running || state == ReplayEngine::State::Stopping) return;
     if (!saveConfig(false)) return;
     m_replayError.clear();
-    if ((replay && !m_globalHotkey->bind(m_settings->hotkey(), error)) || !m_replay->start(profile(), m_config.libraryPath, error, purpose)) {
+    if ((replay && !m_globalHotkey->bind(m_settings->hotkey(), error)) || !m_replay->start(profile(), m_saved.libraryPath, error, purpose)) {
         m_globalHotkey->unbind(); qWarning("%s : non démarré : %s", replay ? "Replay" : "Enregistrement", qUtf8Printable(error));
         m_toasts->show(ToastHost::Error, replay ? QStringLiteral("Le replay n'a pas démarré") : QStringLiteral("L'enregistrement n'a pas démarré"), error, {{QStringLiteral("Voir les réglages"), [this] { m_settings->showTab(0); setPage(Settings); }}});
     } else if (replay) m_auto.started(false);
@@ -1174,9 +1761,9 @@ void MainWindow::autoReplayTick() {
         const auto game = gameNameFromApplication(running.first(), {}); const auto name = game.isEmpty() ? QFileInfo(running.first()).completeBaseName() : game;
         if (!startAutomatically(QStringLiteral("%1 est ouvert").arg(name))) break;
         // The game has the screen: the notification of the system is what says the replay is on.
-        if (!isActiveWindow() && QSystemTrayIcon::isSystemTrayAvailable()) {
+        if (!isActiveWindow() && m_saved.clipSavedNotification) {
             const auto hotkey = shortcutText(m_saved.activeProfile()->replay.hotkey);
-            m_tray->show(); m_tray->showMessage(QStringLiteral("Replay actif pour %1").arg(name), hotkey.isEmpty() ? QStringLiteral("Les %1 dernières secondes sont gardées.").arg(m_saved.activeProfile()->replay.durationSeconds) : QStringLiteral("%1 sauvegarde les %2 dernières secondes.").arg(hotkey).arg(m_saved.activeProfile()->replay.durationSeconds), QSystemTrayIcon::NoIcon, 4000);
+            notifyCapture(QStringLiteral("Replay actif pour %1").arg(name), hotkey.isEmpty() ? QStringLiteral("Les %1 dernières secondes sont gardées.").arg(m_saved.activeProfile()->replay.durationSeconds) : QStringLiteral("%1 sauvegarde les %2 dernières secondes.").arg(hotkey).arg(m_saved.activeProfile()->replay.durationSeconds));
         }
         break;
     }
@@ -1186,27 +1773,18 @@ void MainWindow::autoReplayTick() {
     }
 }
 void MainWindow::copyDiagnostic() {
-    QStringList lines{QStringLiteral("Clipsapp %1").arg(CLIPSAPP_VERSION), systemDescription(), mediaLibraries()};
-    for (const auto& adapter : graphicsAdapters()) lines << QStringLiteral("Carte graphique : ") + adapter;
-    const auto& p = profile(); const auto& v = p.video; const auto stats = m_replay->stats();
-    const bool onDisk = p.replay.storage == QLatin1String("disk");
-    lines << QStringLiteral("Profil « %1 » : %2, %3 × %4 à %5 FPS, %6, encodeur %7, %8 %9, effort %10, %11 s gardées %12, plafond %13 Mio")
-        .arg(p.name, v.targetId.section('|', 0, 0)).arg(v.width).arg(v.height).arg(v.fps).arg(v.codec, v.encoder, v.rateControl).arg(v.rateControl == QLatin1String("quality") ? v.quality : v.bitrateMbps).arg(v.effort).arg(p.replay.durationSeconds)
-        .arg(onDisk ? QStringLiteral("sur disque") : QStringLiteral("en mémoire")).arg(onDisk ? p.replay.diskLimitMiB : p.replay.memoryLimitMiB);
-    QStringList sources; for (const auto& source : p.sources) sources << QStringLiteral("%1 (%2, %3%4)").arg(source.name, sourceKindKey(source.kind), source.targetId == QLatin1String("@default") ? QStringLiteral("par défaut") : source.targetLabel.left(60), source.enabled ? QString() : QStringLiteral(", désactivée"));
-    lines << QStringLiteral("Sources : ") + sources.join(QStringLiteral(", "));
-    const QStringList states{QStringLiteral("arrêté"), QStringLiteral("en démarrage"), QStringLiteral("actif"), QStringLiteral("en arrêt"), QStringLiteral("en erreur")};
-    lines << QStringLiteral("Replay : %1%2%3").arg(states.value(int(m_replay->state())), stats.encoder.isEmpty() ? QString() : QStringLiteral(", ") + stats.encoder, m_replayError.isEmpty() ? QString() : QStringLiteral(", ") + m_replayError);
-    lines << QStringLiteral("Démarrage : avec la session %1, replay automatique %2, %3 jeu(x)").arg(m_saved.launchAtLogin ? QStringLiteral("oui") : QStringLiteral("non"), m_saved.autoReplay).arg(m_saved.replayGames.size());
-    if (auto* log = appLog()) {
-        const auto reports = QDir(log->directory()).entryList({QStringLiteral("crash-*.dmp")}, QDir::Files, QDir::Time);
-        if (!reports.isEmpty()) lines << QStringLiteral("Rapports de plantage : ") + reports.join(QStringLiteral(", "));
-        lines << QString() << QStringLiteral("Journal :") << log->tail(200);
-    }
-    auto* mime = new QMimeData; mime->setText(withoutHome(lines.join('\n'))); QApplication::clipboard()->setMimeData(mime);
-    m_toasts->show(ToastHost::Ok, QStringLiteral("Diagnostic copié"), QStringLiteral("Collez-le dans votre signalement. Le nom de votre dossier personnel y est remplacé par ~."), {}, QStringLiteral("copy"));
+    if (std::exchange(m_diagnosing, true)) return;
+    // The load of the processor and of the card is measured over one second, aside: the window stays free meanwhile.
+    QtConcurrent::run([] { return measureLoad(1000); }).then(this, [this](const MachineLoad& load) {
+        m_diagnosing = false; int findings = 0; auto* mime = new QMimeData; mime->setText(diagnosticText(load, &findings)); QApplication::clipboard()->setMimeData(mime);
+        m_toasts->show(ToastHost::Ok, QStringLiteral("Diagnostic copié"), !findings ? QStringLiteral("Collez-le dans votre signalement. Le nom de votre dossier personnel y est remplacé par ~.") : QStringLiteral("%1 en tête. Collez-le dans votre signalement ; le nom de votre dossier personnel y est remplacé par ~.").arg(findings > 1 ? QStringLiteral("%1 points à regarder y figurent").arg(findings) : QStringLiteral("Un point à regarder y figure")), {}, QStringLiteral("copy"));
+    });
+}
+QString MainWindow::diagnosticText(const MachineLoad& load, int* count) {
+    return diagnosticReport(m_saved,*m_replay,load,m_replayError,count);
 }
 void MainWindow::saveReplay() {
+    m_saveAskedAt = QDateTime::currentMSecsSinceEpoch();
     QString error; if (!m_replay->save(error)) m_toasts->show(ToastHost::Warn, QStringLiteral("Rien à sauvegarder pour l'instant"), error);
 }
 void MainWindow::captureWholeScreen() {
@@ -1236,8 +1814,15 @@ void MainWindow::updateCapture() {
     const bool busy = state == ReplayEngine::State::Starting || state == ReplayEngine::State::Running || state == ReplayEngine::State::Stopping;
     if (state == ReplayEngine::State::Idle && m_restartPending) { m_restartPending = false; QMetaObject::invokeMethod(this, [this] { startCapture(); }, Qt::QueuedConnection); }
     m_settings->setLocked(busy);
+    const bool sharedEncoder = busy && m_replay->history() && m_replay->history()->encoderBusy();
+    if (sharedEncoder || (busy && stats.lost > 0.02)) m_compress->setCaptureBusy(true);
+    else if (!busy || stats.lost < 0.005) m_compress->setCaptureBusy(false);
     // The key that saves a clip belongs to the replay alone, not to a recording without it.
+    m_settings->gamepad()->setBindings(m_saved,m_shortcutsArmed && m_replay->replaying(),m_shortcutsArmed);
     if (!m_replay->replaying()) m_globalHotkey->unbind();
+    // Hidden near the clock, as it is while a game runs, the window has nobody to show the seconds of the
+    // replay to: its bar is not written again twice a second. Showing the window brings it up to date.
+    if (!isVisible() || isMinimized()) { refreshTray(); return; }
     QSet<QString> tracks; for (const auto& source : p.sources) if (source.enabled) tracks.insert(source.trackId);
     ReplayView view; view.capacity = p.replay.durationSeconds; view.hotkey = p.replay.hotkey; view.seconds = stats.seconds; view.bytes = stats.bytes; view.onDisk = p.replay.storage == QLatin1String("disk"); view.saving = m_replay->exporting();
     view.state = state == ReplayEngine::State::Starting ? ReplayView::Starting : state == ReplayEngine::State::Running ? ReplayView::Running : state == ReplayEngine::State::Stopping ? ReplayView::Stopping : state == ReplayEngine::State::Error ? ReplayView::Error : ReplayView::Idle;
@@ -1248,10 +1833,18 @@ void MainWindow::updateCapture() {
         if (m_saved.replayGames.size() > 3) names << QStringLiteral("…");
         view.profileSummary = QStringLiteral("Démarre tout seul avec %1 · %2").arg(names.join(QStringLiteral(", ")), view.profileSummary);
     }
-    const auto format = QStringLiteral("%1p %2 FPS").arg(p.video.height).arg(p.video.fps);
+    if (stats.effectiveFps > 0) {
+        const auto rate = [](double v) { return QString::number(v, 'f', 1).replace('.', ','); };
+        view.cadenceHint = QStringLiteral("Capture récente · %1 i/s sur %2 demandées\n%3 nouvelles images/s · %4 répétitions/s · %5 échéances manquées/s\nLa cadence du jeu peut être différente.")
+            .arg(rate(stats.effectiveFps)).arg(p.video.fps).arg(rate(stats.freshFps))
+            .arg(rate(std::max(0.,stats.effectiveFps-stats.freshFps)), rate(p.video.fps * stats.lost));
+    }
+    const auto format = stats.effectiveFps > 0
+        ? QStringLiteral("%1p · %2/%3 i/s").arg(p.video.height).arg(QString::number(stats.effectiveFps, 'f', 1).replace('.', ',')).arg(p.video.fps)
+        : QStringLiteral("%1p %2 FPS").arg(p.video.height).arg(p.video.fps);
     if (state == ReplayEngine::State::Starting) view.liveSummary = QStringLiteral("Préparation de l'encodeur · %1").arg(targetName(p.video));
     else { const auto game = m_replay->clipGameName(); QStringList parts; if (!game.isEmpty()) parts << (p.gameName.trimmed().isEmpty() && p.detectGame && game != p.name ? game + QStringLiteral(" détecté") : game); parts << format; if (!stats.encoder.isEmpty()) parts << stats.encoder; view.liveSummary = parts.join(QStringLiteral(" · ")); }
-    view.warning = stats.warning; view.warningTitle = QStringLiteral("bordure Windows visible"); view.canFixWarning = p.video.targetId.startsWith(QLatin1String("window:"));
+    view.warning = stats.warning; view.warningTitle = QStringLiteral("bordure Windows visible"); view.canFixWarning = false;
     // A device unplugged silences its track, and the replay goes on: what is missing is said until it is back.
     if (!stats.silent.isEmpty()) {
         view.canFixWarning = false; view.warningTitle = stats.silent.size() > 1 ? QStringLiteral("sources audio absentes") : QStringLiteral("source audio absente");
@@ -1260,9 +1853,15 @@ void MainWindow::updateCapture() {
     // Images given up come before the border: a clip that stutters is the worse of the two.
     if (stats.lost > 0.02) {
         view.warningTitle = QStringLiteral("images perdues"); view.canFixWarning = false;
-        view.warning = QStringLiteral("L'encodeur ne suit pas à %1 FPS : %2 % des images sont perdues. Baissez la fréquence, la résolution ou l'effort d'encodage.").arg(p.video.fps).arg(qRound(stats.lost * 100));
+        view.warning = QStringLiteral("À %1 FPS, %2 % des images ont été perdues ces 5 dernières secondes. Voir Réglages → Général → Sur ce PC.").arg(p.video.fps).arg(qRound(stats.lost * 100));
     }
-    // A screen gone, by a sleep or a cable, comes first: the capture waits for it and starts again by itself.
+    // A screen gone, by a sleep or a cable, comes first. Another screen stands in for it when there is one:
+    // the clips show that screen until the one chosen is back.
+    if (!stats.standIn.isEmpty()) {
+        view.warningTitle = QStringLiteral("écran remplacé"); view.canFixWarning = false;
+        view.warning = QStringLiteral("%1 ne répond plus : la capture continue sur %2 et reviendra d'elle-même sur %1 à son retour.").arg(targetName(p.video), stats.standIn);
+    }
+    // Without any other screen, the capture waits for it and starts again by itself.
     if (stats.screenLost) {
         view.warningTitle = QStringLiteral("écran perdu"); view.canFixWarning = false;
         view.warning = QStringLiteral("%1 ne répond plus. La capture reprend d'elle-même dès son retour ; en attendant, le replay et l'enregistrement gardent une image noire.").arg(targetName(p.video));
@@ -1285,7 +1884,7 @@ bool MainWindow::smokeCheck(QString& error) {
     AppConfig loaded; if (!m_store.load(loaded, error) || loaded.activeProfile()->video.fps != probe) { error = QStringLiteral("Le formulaire sauvegardé n'a pas été retrouvé."); return false; }
     m_settings->setFps(originalFps); m_settings->collect();
     if (!m_store.save(m_config, error)) return false;
-    m_saved = m_config; m_settings->setSaved(m_saved); setWindowModified(false);
+    m_saved = m_config; declareGames(m_saved.replayGames); m_settings->setSaved(m_saved); setWindowModified(false);
     return true;
 }
 bool MainWindow::writePreviews(const QString& directory, QString& error) {
@@ -1301,6 +1900,9 @@ bool MainWindow::writePreviews(const QString& directory, QString& error) {
     setPage(Settings); m_settings->showTab(0); if (!capture("settings-capture.png")) return false;
     m_settings->showTab(1); if (!capture("settings-audio.png")) return false;
     m_settings->showTab(2); if (!capture("settings-general.png")) return false;
+    m_settings->showTab(3);if(!capture("shortcuts.png"))return false;
+    m_settings->showTab(4);if(!capture("system.png"))return false;
+    m_settings->showTab(5);if(!capture("diagnostic.png"))return false;
     m_settings->showTab(0); setPage(Onboarding); if (!capture("onboarding.png")) return false;
     setPage(current == Editor ? Library : current);
     return true;

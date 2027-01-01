@@ -11,9 +11,14 @@
 #include <QWheelEvent>
 #include <algorithm>
 namespace clipsapp {
-ImageViewer::ImageViewer(QWidget* owner) : QWidget(owner, Qt::Window | Qt::FramelessWindowHint), m_owner(owner) {
-    setObjectName("image-viewer"); setWindowTitle(QStringLiteral("Clipsapp")); setWindowModality(Qt::ApplicationModal); setAttribute(Qt::WA_OpaquePaintEvent);
-    setFocusPolicy(Qt::StrongFocus); setMouseTracking(true); followVisibility(this, owner);
+// Over the window of the application, as the clip viewer: Clipsapp stays one window to share.
+ImageViewer::ImageViewer(QWidget* owner) : QWidget(owner ? owner->window() : nullptr, owner ? Qt::WindowFlags() : Qt::Window | Qt::FramelessWindowHint), m_owner(owner),
+    m_cover(new WindowCover(this, [this] { finish(); })) {
+    setObjectName("image-viewer"); setWindowTitle(QStringLiteral("Clipsapp")); setAttribute(Qt::WA_OpaquePaintEvent);
+    // Modal only as a window of its own. Inside the main window, a modal viewer, given its own window
+    // on screen, would block the main window and every key and click with it, its own included.
+    if (isWindow()) setWindowModality(Qt::ApplicationModal);
+    setFocusPolicy(Qt::StrongFocus); setMouseTracking(true); hide();
     setThemedStyleSheet(this, QStringLiteral("QFrame#viewerBar { background: {veil}; border: none; }"));
     // The bar of the clip viewer, with what a picture offers: the editor and a copy for Discord.
     auto* top = new QFrame(this); top->setObjectName("viewerBar"); m_top = top; auto* layout = new QHBoxLayout(top); layout->setContentsMargins(20, 0, 12, 0); layout->setSpacing(12);
@@ -38,7 +43,8 @@ ImageViewer::ImageViewer(QWidget* owner) : QWidget(owner, Qt::Window | Qt::Frame
 void ImageViewer::open(const QStringList& playlist, int index) {
     if (playlist.isEmpty() || index < 0 || index >= playlist.size()) return;
     m_playlist = playlist; m_open = true;
-    if (testAttribute(Qt::WA_DontShowOnScreen) || property("windowed").toBool()) show();
+    if (!isWindow()) m_cover->show();
+    else if (testAttribute(Qt::WA_DontShowOnScreen) || property("windowed").toBool()) show();
     else {
         // The screen the application is on, whole: no frame, no title bar.
         auto* screen = m_owner ? m_owner->screen() : QGuiApplication::primaryScreen();
@@ -64,7 +70,7 @@ void ImageViewer::load(int index) {
 void ImageViewer::jump(int index) { if (index < 0 || index >= m_playlist.size() || index == m_index) return; load(index); }
 void ImageViewer::finish() {
     if (!m_open) return;
-    m_open = false; const auto path = currentPath(); m_hide.stop(); m_image = {}; m_index = -1; hide(); setCursor(Qt::ArrowCursor);
+    m_open = false; const auto path = currentPath(); m_hide.stop(); m_image = {}; m_index = -1; hide(); m_cover->release(); setCursor(Qt::ArrowCursor);
     emit closed(path);
 }
 void ImageViewer::wake() { setControlsVisible(true); m_hide.start(); }
@@ -96,10 +102,17 @@ void ImageViewer::keyPressEvent(QKeyEvent* event) {
     case Qt::Key_Home: jump(0); break;
     case Qt::Key_End: jump(int(m_playlist.size()) - 1); break;
     case Qt::Key_Return: case Qt::Key_Enter: if (m_index >= 0) { const auto path = currentPath(); finish(); emit editRequested(path); } break;
-    case Qt::Key_C: if (event->modifiers() & Qt::ControlModifier && m_index >= 0) emit copyRequested(currentPath()); else QWidget::keyPressEvent(event); break;
-    default: QWidget::keyPressEvent(event);
+    case Qt::Key_C: if (event->modifiers() & Qt::ControlModifier && m_index >= 0) emit copyRequested(currentPath()); break;
+    // Inside the window of the application, a key the viewer does not use goes no further.
+    default: if (isWindow()) QWidget::keyPressEvent(event); else event->accept();
     }
 }
+bool ImageViewer::event(QEvent* event) {
+    // The keys are the viewer's: the shortcuts of the window below wait.
+    if (event->type() == QEvent::ShortcutOverride && m_open) { event->accept(); return true; }
+    return QWidget::event(event);
+}
+bool ImageViewer::focusNextPrevChild(bool next) { return m_open || QWidget::focusNextPrevChild(next); }
 void ImageViewer::mouseMoveEvent(QMouseEvent* event) { wake(); QWidget::mouseMoveEvent(event); }
 void ImageViewer::mouseDoubleClickEvent(QMouseEvent* event) { if (event->button() == Qt::LeftButton && !childAt(event->position().toPoint())) finish(); }
 // The wheel goes through the pictures, one a notch.

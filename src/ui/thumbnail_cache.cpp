@@ -1,4 +1,5 @@
 #include "thumbnail_cache.h"
+#include "core/i18n.h"
 #include "media/clip_reader.h"
 #include "core/clip_library.h"
 #include <QImageReader>
@@ -32,7 +33,7 @@ ThumbnailCache::ThumbnailCache(QObject* parent) : QObject(parent) {
             const int attempts = result.image.isNull() ? (m_meta.contains(result.key) ? m_meta[result.key].attempts : 0) + 1 : 0;
             m_meta.insert(result.key, {result.info.durationMs, result.info.size, result.info.fps, int(result.info.audio.size()), result.image.isNull(), attempts, QDateTime::currentMSecsSinceEpoch()});
             // The views ask again once the wait is over: a clip still being written, or replaced, is read by then.
-            if (result.image.isNull() && attempts < 3) QTimer::singleShot(retryDelay, this, [this, key = result.key] { emit ready(key); });
+            if (result.image.isNull() && attempts < 3) QTimer::singleShot(retryDelay, this, [this, key = result.key] { m_cache.remove(key); emit ready(key); });
             if (result.error.isEmpty() && !isImageFile(result.info.path)) m_marks.insert(result.key, result.info.compressed);
             const auto cost = std::max(1, int(result.image.sizeInBytes() / 1024)); m_cache.insert(result.key, new ClipPreview(result), cost);
             if (result.stored) m_stored.insert(result.key);
@@ -47,9 +48,18 @@ ThumbnailCache::ThumbnailCache(QObject* parent) : QObject(parent) {
         for (const auto& key : gone) { m_meta.remove(key); m_stored.remove(key); m_cache.remove(key); m_marks.remove(key); }
         if (!gone.isEmpty()) { m_unsaved = true; m_saveLater.start(); }
     });
-    connect(&m_marking, &QFutureWatcher<QHash<QString, bool>>::finished, this, [this] {
+    connect(&m_marking, &QFutureWatcher<QHash<QString,ClipInfo>>::finished, this, [this] {
         m_markFlight.clear(); const auto found = m_marking.result(); if (m_marks.size() >= 20000) m_marks.clear();
-        for (auto it = found.cbegin(); it != found.cend(); ++it) m_marks.insert(it.key(), it.value());
+        for (auto it=found.cbegin();it!=found.cend();++it) {
+            const auto& info=it.value();
+            m_marks.insert(it.key(),info.compressed);
+            if (!m_meta.contains(it.key()) && m_meta.size()<20000) {
+                if (info.durationMs>0 && info.videoStream>=0) {
+                    m_meta.insert(it.key(),{info.durationMs,info.size,info.fps,int(info.audio.size())});
+                } else m_noHeader.insert(it.key());
+            }
+            emit ready(it.key());
+        }
         if (!found.isEmpty() && !m_storage.isEmpty()) { m_unsaved = true; m_saveLater.start(); }
         emit marksReady(); startMarks();
     });
@@ -105,54 +115,96 @@ void ThumbnailCache::save() {
     QJsonObject marks; for (auto it = m_marks.cbegin(); it != m_marks.cend(); ++it) marks.insert(it.key(), it.value());
     QSaveFile file(indexPath(m_storage)); const auto bytes = QJsonDocument(QJsonObject{{"version", 1}, {"clips", clips}, {"marks", marks}}).toJson(QJsonDocument::Compact);
     if (file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit()) m_unsaved = false;
-    else qWarning("Miniatures : index non enregistré (%s).", qUtf8Printable(file.errorString()));
+    else qWarning(qUtf8Printable(trText("Miniatures : index non enregistré (%s).")), qUtf8Printable(file.errorString()));
+}
+void ThumbnailCache::invalidateImage(const QString& key) {
+    // Called with queued work suspended. An annotation may have changed pixels
+    // without changing the file size or capture date used by the cache key.
+    m_cache.remove(key);
+    m_meta.remove(key);
+    if (m_stored.remove(key)) QFile::remove(imagePath(key));
+    m_unsaved=true;
+    m_saveLater.start();
+}
+void ThumbnailCache::setBackground(bool background) {
+    if (m_background == background) return;
+    m_background = background;
+    m_cache.setMaxCost(background ? std::min(4096, m_fullBudget) : m_fullBudget);
+    if (!background) { startNext(); startMarks(); }
 }
 void ThumbnailCache::setActive(bool active) {
     m_active = active;
     if (!active) { if (m_stop) *m_stop = true; m_queue.clear(); m_pending.clear(); }
-    else startNext();
+    else {
+        for (auto it=m_demand.cbegin();it!=m_demand.cend();++it) request(it.key(),it->path);
+        startNext(); startMarks();
+    }
+}
+void ThumbnailCache::watch(const QString& key,const QString& path,bool visible) {
+    if (visible) {
+        auto& demand=m_demand[key];
+        demand.path=path;
+        if (++demand.users==1) request(key,path);
+        return;
+    }
+    const auto it=m_demand.find(key);
+    if (it==m_demand.end() || --it->users>0) return;
+    m_demand.erase(it);
+    // Do not cancel an in-flight decode just because a row crossed the edge.
+    // Discard only queued jobs; the next visible picture should come first.
+    if (m_pending.contains(key) && m_queue.removeIf([&](const auto& pair){return pair.first==key;}))
+        m_pending.remove(key);
 }
 void ThumbnailCache::request(const QString& key, const QString& path) {
-    if (!m_active || m_cache.contains(key) || m_stored.contains(key) || m_pending.contains(key) || m_pending.size() >= 32) return;
+    if (!m_active || m_cache.contains(key) || m_stored.contains(key) || m_pending.contains(key) || (m_pending.size() >= 32 && !m_demand.contains(key))) return;
     if (const auto* known = meta(key); known && known->failed && (known->attempts >= 3 || QDateTime::currentMSecsSinceEpoch() - known->failedAt < retryDelay)) return;
     m_pending.insert(key); m_queue.enqueue({key, path}); startNext();
 }
 void ThumbnailCache::startNext() {
-    if (!m_active || m_busy || m_queue.isEmpty()) return;
+    if (m_background || !m_active || m_busy || m_queue.isEmpty()) return;
     m_busy = true;
     const auto job = m_queue.dequeue(); m_stop = std::make_shared<std::atomic_bool>(false); const auto stop = m_stop;
     const auto file = m_storage.isEmpty() ? QString() : imagePath(job.first);
-    m_worker.setFuture(QtConcurrent::run([job, stop, file] {
+    const auto box = m_previewSize;
+    m_worker.setFuture(QtConcurrent::run([job, stop, file, box] {
         ClipPreview result; result.key = job.first;
         if (isImageFile(job.second)) {
             // A picture is read straight at the size of its preview; its own size is what the row tells.
             QImageReader reader(job.second); reader.setAutoTransform(true); result.info.path = job.second; result.info.size = reader.size();
-            if (result.info.size.isValid()) reader.setScaledSize(result.info.size.scaled(128, 72, Qt::KeepAspectRatio).expandedTo({1, 1}));
+            if (result.info.size.isValid()) reader.setScaledSize(result.info.size.scaled(box, Qt::KeepAspectRatio).expandedTo({1, 1}));
             result.image = reader.read(); if (result.image.isNull()) result.error = reader.errorString();
         } else try {
             // Short, infrequent previews do not allocate another GPU decoder
             // while the replay is using the GPU. Only one job runs at a time.
-            ClipReader reader(job.second, false); result.info = reader.info();
-            const auto time = std::min<qint64>(500, result.info.durationMs / 10); reader.seek(time); reader.readUntil(time + 1, *stop, true);
-            if (!*stop) result.image = reader.frameAt(time).scaled({128, 72}, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            ClipReader reader(job.second, ClipReader::Snapshot{}); result.info = reader.info();
+            reader.setFrameOutput({box,{}});
+            const auto time = std::min<qint64>(500, result.info.durationMs / 10); reader.seek(time); reader.readUntil(time + 1, *stop, true, -1, time);
+            if (!*stop) result.image = reader.frameAt(time);
         } catch (const std::exception& error) { result.error = QString::fromUtf8(error.what()); }
         // Written here, away from the interface; the index follows once the result is back.
         if (!file.isEmpty() && !result.image.isNull()) result.stored = result.image.save(file, "JPG", 90);
         return result;
     }));
 }
-void ThumbnailCache::requestMarks(const QList<QPair<QString, QString>>& clips) {
+void ThumbnailCache::requestMarks(const QList<QPair<QString, QString>>& clips,bool needDuration) {
     QSet<QString> asked = m_markFlight; for (const auto& clip : std::as_const(m_markQueue)) asked.insert(clip.first);
-    for (const auto& clip : clips) if (!m_marks.contains(clip.first) && !asked.contains(clip.first)) { m_markQueue.append(clip); asked.insert(clip.first); }
+    for (const auto& clip : clips) {
+        const auto& key=clip.first;
+        const bool readingTime=needDuration && m_meta.size()<20000 && !m_meta.contains(key) && !m_noHeader.contains(key);
+        if (!asked.contains(key) && (needDuration?readingTime:!m_marks.contains(key))) {
+            if (needDuration && m_meta.size()+asked.size()>=20000) break;
+            m_markQueue.append(clip); asked.insert(key);
+        }
+    }
     startMarks();
 }
 // Only the containers are read, one clip after the other: a few milliseconds each.
 void ThumbnailCache::startMarks() {
-    if (m_marking.isRunning() || m_markQueue.isEmpty()) return;
-    const auto clips = std::exchange(m_markQueue, {}); const auto stop = m_markStop; for (const auto& clip : clips) m_markFlight.insert(clip.first);
+    if (m_background || !m_active || !m_markFlight.isEmpty() || m_markQueue.isEmpty()) return;
+    const auto clips = m_markQueue.first(std::min<qsizetype>(32, m_markQueue.size())); m_markQueue.remove(0, clips.size()); const auto stop = m_markStop; for (const auto& clip : clips) m_markFlight.insert(clip.first);
     m_marking.setFuture(QtConcurrent::run([clips, stop] {
-        QHash<QString, bool> found;
-        for (const auto& clip : clips) { if (*stop) break; if (QFileInfo(clip.second).isFile()) found.insert(clip.first, compressedByClipsapp(clip.second)); }
+        QHash<QString,ClipInfo> found;
+        for (const auto& clip : clips) { if (*stop) break; found.insert(clip.first,readContainerHeader(clip.second)); }
         return found;
     }));
 }

@@ -3,6 +3,7 @@
 #include <QMutex>
 #include <QString>
 #include <QStringList>
+#include <atomic>
 
 namespace clipsapp {
 // The application's own journal, on this PC only: what it did and what went wrong. Two files at
@@ -18,7 +19,11 @@ public:
     void write(const QString& level, const QString& message);
     // The last lines written, the older file first.
     QStringList tail(int lines);
+    quint64 warnings() const { return m_warnings.load(); }
+    quint64 audioWarnings() const { return m_audioWarnings.load(); }
+    quint64 errors() const { return m_errors.load(); }
 private:
+    std::atomic<quint64> m_warnings{0}, m_audioWarnings{0}, m_errors{0};
     void append(const QString& line);
     void flushRepeats();
     QString m_directory;

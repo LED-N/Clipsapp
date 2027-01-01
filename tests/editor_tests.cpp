@@ -1,3 +1,5 @@
+#include "core/variant.h"
+#include <QScopeGuard>
 #include <QtTest>
 #include <QAction>
 #include <QCheckBox>
@@ -10,6 +12,7 @@
 #include <QSpinBox>
 #include <QDoubleSpinBox>
 #include <QComboBox>
+#include <QSplitter>
 #include <QListWidget>
 #include <QPushButton>
 #include <QAbstractButton>
@@ -28,11 +31,15 @@
 #include "media/clip_reader.h"
 #include "media/clip_player.h"
 #include "media/clip_exporter.h"
+#include "media/track_denoise.h"
+#include "ui/widgets.h"
 #include "ui/clip_editor.h"
 #include "ui/video_canvas.h"
 #include "ui/clip_timeline.h"
 #include "ui/source_dialog.h"
 #include "ui/main_window.h"
+#include "capture/replay_engine.h"
+#include "ui/theme.h"
 #include "core/config_store.h"
 #include "media/clip_analysis.h"
 #include "ui/theme.h"
@@ -40,11 +47,14 @@
 #include "ui/clip_list.h"
 #include "platform/system_info.h"
 #include "ui/library_page.h"
+#include "ui/review_pane.h"
+#include "ui/region_capture.h"
+#include "platform/gamepad.h"
+#include <QScreen>
 #include "ui/discord_batch.h"
 #include "ui/compressor_dialog.h"
 #include "ui/compressor_page.h"
 #include "ui/compress_batch.h"
-#include "ui/compare_view.h"
 #include "media/clip_compressor.h"
 #include "ui/widgets.h"
 #include "ui/replay_strip.h"
@@ -104,6 +114,29 @@ QByteArray digest(const QString& path) { QFile file(path); if (!file.open(QIODev
 class EditorTests final : public QObject {
     Q_OBJECT
 private:
+    // Keep copy/paste checks in Qt's process-local clipboard. The windows
+    // platform plugin would read and overwrite the user's clipboard, even
+    // when the widget under test is hidden.
+    static void runWithPrivateClipboard() {
+        QTemporaryDir output;
+        QVERIFY(output.isValid());
+        const auto result=output.filePath("result.txt");
+        QProcess child;
+        auto env=QProcessEnvironment::systemEnvironment();
+        env.insert("QT_QPA_PLATFORM","offscreen");
+#ifdef Q_OS_WIN
+        env.insert("QT_QPA_FONTDIR",QDir::fromNativeSeparators(env.value("WINDIR"))+"/Fonts");
+#endif
+        child.setProcessEnvironment(env);
+        child.start(QCoreApplication::applicationFilePath(),
+                    {QString::fromLatin1(QTest::currentTestFunction()),"-o",result+",txt"});
+        QVERIFY2(child.waitForFinished(45000),qPrintable(child.errorString()));
+        QFile log(result);
+        QVERIFY2(log.open(QIODevice::ReadOnly),child.readAllStandardError().constData());
+        const auto report=log.readAll();
+        QVERIFY2(child.exitStatus()==QProcess::NormalExit && !child.exitCode() && !report.contains("SKIP ")
+                 && report.contains(QByteArray("PASS   : EditorTests::")+QTest::currentTestFunction()+"()"),report.constData());
+    }
     QTemporaryDir m_directory;
     QString m_source;
     ClipInfo m_info;
@@ -117,6 +150,19 @@ private:
         while (done.isEmpty() && failed.isEmpty() && timeout.elapsed() < 15000) QTest::qWait(20);
         if (done.isEmpty()) { QTest::qFail(qPrintable(failed.isEmpty() ? QString("Export timed out") : failed.first().first().toString()), __FILE__, __LINE__); return {}; }
         return path;
+    }
+    // The checksum of each packet of one stream ("v:0", "a:1"), read as it is stored; and the time of the first one.
+    static QStringList packetSums(const QString& file, const QString& stream, qint64* firstPts = nullptr) {
+        QProcess process; process.start(QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe"), {"-nostdin", "-v", "error", "-i", file, "-map", "0:" + stream, "-c", "copy", "-f", "framemd5", "pipe:1"});
+        if (!process.waitForFinished(10000) || process.exitCode()) return {};
+        QStringList sums;
+        for (const auto& line : QString::fromUtf8(process.readAllStandardOutput()).split('\n')) {
+            const auto fields = line.split(','); if (line.startsWith('#') || fields.size() < 6) continue;
+            if (firstPts && sums.isEmpty()) *firstPts = fields[2].trimmed().toLongLong();
+            // The sixth field: what follows describes side data, such as the samples to skip at the start.
+            sums.append(fields[5].trimmed());
+        }
+        return sums;
     }
     std::vector<float> samples(ClipReader& reader, const QList<TrackEdit>& tracks) {
         const int count = int(std::min<qint64>(48000, (reader.info().durationMs - 500) * 48));
@@ -229,16 +275,16 @@ private slots:
         ClipEditor editor; editor.setAttribute(Qt::WA_DontShowOnScreen); editor.resize(1050, 740); editor.show(); editor.openClip(m_source);
         auto* width = editor.findChild<QSpinBox*>("crop-width"); QTRY_VERIFY_WITH_TIMEOUT(width->isEnabled(), 5000);
         auto* exportButton = editor.findChild<QPushButton*>("export-clip"); auto* mode = editor.findChild<Segmented*>("export-audio-mode"); QVERIFY(exportButton); QVERIFY(mode);
-        QVERIFY(!exportButton->isEnabled()); QVERIFY(mode->isVisible());
+        QVERIFY(!exportButton->isEnabled()); QVERIFY(!mode->isHidden());
         width->setValue(160); QVERIFY(exportButton->isEnabled()); width->setValue(320); QVERIFY(!exportButton->isEnabled());
         mode->setCurrentIndex(1); QVERIFY(exportButton->isEnabled()); mode->setCurrentIndex(0); QVERIFY(!exportButton->isEnabled());
         auto* volume = editor.findChild<QSlider*>("track-volume-0"); volume->setValue(50); QVERIFY(exportButton->isEnabled()); volume->setValue(100); QVERIFY(!exportButton->isEnabled());
         auto* timeline = editor.findChild<ClipTimeline*>();
         const auto remove = [&](int row) { auto* button = timeline->findChild<QAbstractButton*>(QString("track-remove-%1").arg(row)); QVERIFY(button); button->click(); QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); };
-        remove(1); QCOMPARE(timeline->volumes().size(), 2); QVERIFY(mode->isVisible()); QVERIFY(exportButton->isEnabled());
+        remove(1); QCOMPARE(timeline->volumes().size(), 2); QVERIFY(!mode->isHidden()); QVERIFY(exportButton->isEnabled());
         remove(1); QCOMPARE(timeline->volumes().size(), 1); QVERIFY(mode->isHidden());
         remove(0); QCOMPARE(timeline->volumes().size(), 0); QVERIFY(mode->isHidden()); QCOMPARE(editor.findChild<QLabel*>("export-audio-summary")->text(), QStringLiteral("Export sans audio"));
-        editor.findChild<QPushButton*>("restore-audio-tracks")->click(); QCOMPARE(timeline->volumes().size(), 3); QVERIFY(mode->isVisible()); QVERIFY(!exportButton->isEnabled());
+        editor.findChild<QPushButton*>("restore-audio-tracks")->click(); QCOMPARE(timeline->volumes().size(), 3); QVERIFY(!mode->isHidden()); QVERIFY(!exportButton->isEnabled());
         editor.suspend();
     }
     void editorOffersTheOriginalForTrashOnlyAfterASuccessfulExportAndDisablesDuplicateExports() {
@@ -246,7 +292,7 @@ private slots:
         auto* width = editor.findChild<QSpinBox*>("crop-width"); QTRY_VERIFY_WITH_TIMEOUT(width->isEnabled(), 5000);
         auto* exportButton = editor.findChild<QPushButton*>("export-clip"); auto* banner = editor.findChild<QWidget*>("export-banner"); QVERIFY(exportButton); QVERIFY(banner); QVERIFY(banner->isHidden());
         // The reason an export is unavailable is written next to the button.
-        QVERIFY(static_cast<ElideLabel*>(editor.findChild<QLabel*>("editor-hint"))->fullText().startsWith(QStringLiteral("Rien à exporter")));
+        QVERIFY(editor.findChild<QLabel*>("export-note")->text().startsWith(QStringLiteral("Rien à exporter")));
         QString error; const auto unchanged = m_directory.filePath("ui-unchanged.mp4"); QVERIFY(!editor.exportTo(unchanged, error)); QVERIFY(!QFile::exists(unchanged));
         auto* exporter = editor.findChild<ClipExporter*>(); QSignalSpy done(exporter, &ClipExporter::completed), deleteRequested(&editor, &ClipEditor::deleteRequested), opened(&editor, &ClipEditor::openRequested);
         const auto path = m_directory.filePath("ui-edited.mp4");
@@ -327,6 +373,399 @@ private slots:
         const auto cancelledPath = m_directory.filePath("sized-cancelled.discord.mp4"); QVERIFY2(exporter.start(m_info, defaultEdit(m_info), cancelledPath, error, {"libsvtav1"}, options), qPrintable(error)); exporter.cancel();
         QTRY_COMPARE_WITH_TIMEOUT(cancelled.size(), 1, 3000); QVERIFY(!QFile::exists(cancelledPath)); QVERIFY(QDir(m_directory.path()).entryList({".clipsapp-pass-*"}, QDir::Dirs | QDir::Hidden).isEmpty()); QCOMPARE(digest(m_source), m_digest);
     }
+    void editorExportCopiesTheVideoFromAKeyframeAndTheTracksLeftAsTheyAre() {
+        // The index lists the pictures a copy can start on, from the first one.
+        QVERIFY(m_info.keyframesUs.size() >= 2); QCOMPARE(m_info.keyframesUs.first(), 0); const qint64 key = m_info.keyframesUs[1];
+        QVERIFY2(key > 0 && key < m_info.durationMs * 1000 - 1000000, qPrintable(QString::number(key)));
+        auto edit = defaultEdit(m_info); edit.separateTracks = true; edit.startMs = key / 1000 + 400; edit.endMs = m_info.durationMs - 100;
+        auto plan = planEditorExport(m_info, edit, false);
+        QVERIFY(plan.copyVideo); QVERIFY(plan.startMoves); QCOMPARE(plan.startUs, key); QCOMPARE(plan.copiedTracks.size(), 3);
+        // From anywhere but such a picture, a copied track would carry the seconds before the start: the sound is encoded too.
+        plan = planEditorExport(m_info, edit, true); QVERIFY(!plan.copyVideo); QVERIFY(plan.startMoves); QCOMPARE(plan.startUs, edit.startMs * 1000); QVERIFY(plan.copiedTracks.isEmpty());
+        auto croppedOnKey = edit; croppedOnKey.startMs = key / 1000; croppedOnKey.crop = QRect(0, 0, 160, 96); plan = planEditorExport(m_info, croppedOnKey, false); QVERIFY(!plan.copyVideo); QCOMPARE(plan.copiedTracks.size(), 3);
+        auto onKey = edit; onKey.startMs = key / 1000; plan = planEditorExport(m_info, onKey, false); QVERIFY(plan.copyVideo); QVERIFY(!plan.startMoves); QCOMPARE(plan.startUs, key);
+        auto cropped = edit; cropped.crop = QRect(0, 0, 160, 96); plan = planEditorExport(m_info, cropped, false); QVERIFY(!plan.copyVideo); QVERIFY(!plan.startMoves);
+        auto louder = edit; louder.tracks[0].volume = 1.5; QCOMPARE(planEditorExport(m_info, louder, false).copiedTracks, (QList<int>{edit.tracks[1].stream, edit.tracks[2].stream}));
+        auto mixed = edit; mixed.separateTracks = false; QVERIFY(planEditorExport(m_info, mixed, false).copiedTracks.isEmpty());
+        mixed.tracks[1].muted = mixed.tracks[2].muted = true; QCOMPARE(planEditorExport(m_info, mixed, false).copiedTracks, QList<int>{edit.tracks[0].stream});
+        auto other = m_info; other.videoCodec = "vp9"; QVERIFY(!planEditorExport(other, edit, false).copyVideo);
+        QCOMPARE(qualityEncoders("hevc").first(), QStringLiteral("hevc_nvenc")); QCOMPARE(qualityEncoders("h264").last(), QStringLiteral("libopenh264")); QVERIFY(qualityEncoders("av1").contains("h264_qsv"));
+
+        // Without loss: the packets of the picture and of every track are those of the original, from the picture before the start.
+        const auto sourceVideo = packetSums(m_source, "v:0"); QVERIFY(!sourceVideo.isEmpty());
+        ClipExportOptions options; options.keepQuality = true;
+        const auto lossless = exported(edit, "lossless.mp4", options); QVERIFY(!lossless.isEmpty());
+        qint64 firstPts = -1; const auto video = packetSums(lossless, "v:0", &firstPts); QVERIFY(!video.isEmpty());
+        const auto at = sourceVideo.indexOf(video.first()); QCOMPARE(at, int(qRound(key / 1000000.0 * m_info.fps))); QCOMPARE(sourceVideo.mid(at, video.size()), video); QCOMPARE(firstPts, 0);
+        for (int track = 0; track < 3; ++track) {
+            qint64 audioStart = 0; const auto source = packetSums(m_source, QString("a:%1").arg(track)), copied = packetSums(lossless, QString("a:%1").arg(track), &audioStart); QVERIFY(!copied.isEmpty());
+            const auto from = source.indexOf(copied.first()); QVERIFY(from >= 0); QCOMPARE(source.mid(from, copied.size()), copied);
+            // At most one packet of sound before the picture, as any encoder leaves: never seconds hidden at the start.
+            QVERIFY2(audioStart > -2048, qPrintable(QString::number(audioStart)));
+        }
+        ClipReader losslessReader(lossless, false); const auto losslessInfo = losslessReader.info(); QCOMPARE(losslessInfo.videoCodec, QStringLiteral("h264")); QCOMPARE(losslessInfo.audio.size(), 3);
+        QVERIFY2(std::abs(losslessInfo.durationMs - (edit.endMs - key / 1000)) < 80, qPrintable(QString::number(losslessInfo.durationMs)));
+        QCOMPARE(losslessInfo.audio[1].name, m_info.audio[1].name); losslessReader.readUntil(300, m_stop); QVERIFY(!losslessReader.frameAt(0).isNull());
+
+        // To the frame: the picture and the sound are encoded again from the chosen start.
+        options.exactStart = true; const auto exact = exported(edit, "exact.mp4", options); QVERIFY(!exact.isEmpty());
+        const auto encoded = packetSums(exact, "v:0"); QVERIFY(!encoded.isEmpty()); QCOMPARE(sourceVideo.indexOf(encoded.first()), -1);
+        ClipReader exactReader(exact, false); QVERIFY2(std::abs(exactReader.info().durationMs - (edit.endMs - edit.startMs)) < 80, qPrintable(QString::number(exactReader.info().durationMs)));
+        qint64 exactAudioStart = 0; const auto encodedSound = packetSums(exact, "a:0", &exactAudioStart); QVERIFY(!encodedSound.isEmpty()); QVERIFY(!packetSums(m_source, "a:0").contains(encodedSound[encodedSound.size() / 2]));
+        QVERIFY2(exactAudioStart > -2048, qPrintable(QString::number(exactAudioStart)));
+        QCOMPARE(digest(m_source), m_digest);
+
+        // The editor says what will be written. It always cuts to the frame: a start no copy can begin on is encoded again.
+        ClipEditor editor; editor.setAttribute(Qt::WA_DontShowOnScreen); editor.resize(1050, 740); editor.show(); editor.openClip(m_source);
+        auto* start = editor.findChild<QDoubleSpinBox*>("trim-start"); QTRY_VERIFY_WITH_TIMEOUT(start->isEnabled(), 5000);
+        auto* summary = editor.findChild<QLabel*>("export-cut-summary"); QVERIFY(summary); QVERIFY(!editor.findChild<QWidget*>("export-cut-mode"));
+        QVERIFY2(summary->text().contains(QStringLiteral("copiée telle quelle")), qPrintable(summary->text()));
+        start->setValue(edit.startMs / 1000.0); QVERIFY2(summary->text().contains(QStringLiteral("image près")), qPrintable(summary->text()));
+        auto* width = editor.findChild<QSpinBox*>("crop-width"); width->setValue(160); QVERIFY(summary->isHidden()); width->setValue(320); QVERIFY(summary->isVisible());
+        auto* exporter = editor.findChild<ClipExporter*>(); QSignalSpy done(exporter, &ClipExporter::completed); QString error;
+        const auto fromEditor = m_directory.filePath("lossless-editor.mp4"); QVERIFY2(editor.exportTo(fromEditor, error), qPrintable(error)); QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 15000);
+        const auto editorVideo = packetSums(fromEditor, "v:0"); QVERIFY(!editorVideo.isEmpty()); QCOMPARE(sourceVideo.indexOf(editorVideo.first()), -1);
+        { const auto made = editor.currentEdit(); ClipReader fromEditorReader(fromEditor, false); QVERIFY2(std::abs(fromEditorReader.info().durationMs - (made.endMs - made.startMs)) < 80, qPrintable(QString::number(fromEditorReader.info().durationMs))); }
+        editor.suspend();
+        QVERIFY(copyStartsCleanly(m_source, key)); QVERIFY(!copyStartsCleanly(m_source, key + 400000));
+    }
+    void editorExportEncodesWhenTheIndexCannotSayWhereAGroupStarts() {
+        // Pictures reordered in a hierarchy, with groups that lean on the previous one: the index dates the
+        // groups where they are decoded, by a delay that changes from one to the next.
+        const auto reordered = m_directory.filePath("reordered.mp4"); QProcess process;
+        process.start(QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe"), {"-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x192:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "4", "-map", "0", "-map", "1", "-c:v", "libkvazaar", "-kvazaar-params", "preset=ultrafast,gop=8,period=32", "-tag:v", "hvc1", "-c:a", "aac", reordered});
+        QVERIFY(process.waitForFinished(30000)); QVERIFY2(process.exitCode() == 0, process.readAllStandardError().constData());
+        ClipReader reader(reordered, false); const auto info = reader.info(); QVERIFY(info.keyframesUs.size() >= 3);
+        auto edit = defaultEdit(info); edit.startMs = info.keyframesUs[1] / 1000 + 300; edit.endMs = info.durationMs - 200;
+        const auto plan = planEditorExport(info, edit, false); QVERIFY(plan.copyVideo); QVERIFY(!copyStartsCleanly(reordered, plan.startUs));
+        ClipExporter exporter; QSignalSpy done(&exporter, &ClipExporter::completed), failed(&exporter, &ClipExporter::failed); QString error; ClipExportOptions options; options.keepQuality = true;
+        const auto path = m_directory.filePath("reordered-export.mp4"); QVERIFY2(exporter.start(info, edit, path, error, {"libopenh264"}, options), qPrintable(error));
+        QTRY_VERIFY_WITH_TIMEOUT(!done.isEmpty() || !failed.isEmpty(), 30000); QVERIFY2(failed.isEmpty(), failed.isEmpty() ? "" : qPrintable(failed.first().first().toString()));
+        // Encoded from the chosen frame rather than copied from a wrong one.
+        ClipReader result(path, false); QVERIFY2(std::abs(result.info().durationMs - (edit.endMs - edit.startMs)) < 80, qPrintable(QString::number(result.info().durationMs))); QCOMPARE(result.info().videoCodec, QStringLiteral("h264"));
+    }
+    void lightenedExportWeighsLessAndGivesWayToTheCopyWhenItGainsTooLittle() {
+        // What the video spends at its busiest comes from the index: never less than its average.
+        QVERIFY2(m_info.videoPeakBitrate > 0 && m_info.videoPeakBitrate >= m_info.videoBitrate * 9 / 10, qPrintable(QStringLiteral("%1 / %2").arg(m_info.videoPeakBitrate).arg(m_info.videoBitrate)));
+        QVERIFY(canLighten(m_info)); auto other = m_info; other.videoCodec = "vp9"; QVERIFY(!canLighten(other));
+        const qint64 key = m_info.keyframesUs[1], bytes = QFileInfo(m_source).size();
+        auto edit = defaultEdit(m_info); edit.separateTracks = true; edit.startMs = key / 1000 + 400; edit.endMs = m_info.durationMs - 100;
+        // An encoding never spends more than the original at its busiest, and less for a part of the image.
+        QCOMPARE(videoCeiling(m_info, edit, bytes), std::max<qint64>(250000, std::max(m_info.videoPeakBitrate, m_info.videoBitrate)));
+        auto heavy = m_info; heavy.videoBitrate = heavy.videoPeakBitrate = 8000000; QCOMPARE(videoCeiling(heavy, edit, bytes), qint64(8000000));
+        auto cropped = edit; cropped.crop = QRect(0, 0, 160, 96); QVERIFY(videoCeiling(heavy, cropped, bytes) < videoCeiling(heavy, edit, bytes));
+        auto unknown = m_info; unknown.videoBitrate = unknown.videoPeakBitrate = 0; QVERIFY(videoCeiling(unknown, edit, bytes) > bytes * 8000 / m_info.durationMs);
+        // Lightened, the video is encoded from the chosen frame whatever a copy could do; a track left as it sounds is copied only from a picture a copy starts on.
+        auto plan = planEditorExport(m_info, edit, false, true); QVERIFY(!plan.copyVideo); QVERIFY(!plan.startMoves); QCOMPARE(plan.startUs, edit.startMs * 1000); QVERIFY(plan.copiedTracks.isEmpty());
+        auto onKey = edit; onKey.startMs = key / 1000; plan = planEditorExport(m_info, onKey, false, true); QVERIFY(!plan.copyVideo); QCOMPARE(plan.copiedTracks.size(), 3);
+        const auto run = [&](const ClipInfo& info, const QString& name, ClipExporter::Outcome expected, qint64* plain = nullptr) -> QString {
+            ClipExporter exporter; QSignalSpy done(&exporter, &ClipExporter::completed), failed(&exporter, &ClipExporter::failed); QString error; ClipExportOptions options; options.keepQuality = true; options.lighten = true;
+            const auto path = m_directory.filePath(name); if (!exporter.start(info, edit, path, error, {"libopenh264"}, options)) { QTest::qFail(qPrintable(error), __FILE__, __LINE__); return {}; }
+            QElapsedTimer timeout; timeout.start(); while (done.isEmpty() && failed.isEmpty() && timeout.elapsed() < 30000) QTest::qWait(20);
+            if (done.isEmpty()) { QTest::qFail(qPrintable(failed.isEmpty() ? QString("Export timed out") : failed.first().first().toString()), __FILE__, __LINE__); return {}; }
+            if (exporter.outcome() != expected) { QTest::qFail(qPrintable(QStringLiteral("outcome %1").arg(int(exporter.outcome()))), __FILE__, __LINE__); return {}; }
+            if (plain) *plain = exporter.plainVideoBytes();
+            return path;
+        };
+        // A clip recorded far above what it needs: the lightened file is kept, encoded again from the chosen frame, well under the copy.
+        qint64 plain = 0;
+        const auto light = run(heavy, "lightened.mp4", ClipExporter::Outcome::Lightened, &plain); QVERIFY(!light.isEmpty());
+        QVERIFY2(plain > 0 && QFileInfo(light).size() <= 0.85 * plain, qPrintable(QStringLiteral("%1 / %2").arg(QFileInfo(light).size()).arg(plain)));
+        const auto sourceVideo = packetSums(m_source, "v:0"); const auto lightVideo = packetSums(light, "v:0"); QVERIFY(!lightVideo.isEmpty()); QCOMPARE(sourceVideo.indexOf(lightVideo.first()), -1);
+        ClipReader lightReader(light, false); QVERIFY2(std::abs(lightReader.info().durationMs - (edit.endMs - edit.startMs)) < 80, qPrintable(QString::number(lightReader.info().durationMs))); QCOMPARE(lightReader.info().audio.size(), 3);
+        // A clip already at its useful weight: lightening it would gain next to nothing, and it is exported without loss, as without the option.
+        auto lean = m_info; lean.videoBitrate = lean.videoPeakBitrate = 20000;
+        const auto kept = run(lean, "already-light.mp4", ClipExporter::Outcome::AlreadyLight); QVERIFY(!kept.isEmpty());
+        const auto keptVideo = packetSums(kept, "v:0"); QVERIFY(!keptVideo.isEmpty()); const auto at = sourceVideo.indexOf(keptVideo.first());
+        QCOMPARE(at, int(qRound(key / 1000000.0 * m_info.fps))); QCOMPARE(sourceVideo.mid(at, keptVideo.size()), keptVideo);
+        // Cropped, there is no copy to fall back on: the lightened file is kept whatever it weighs.
+        edit = cropped; const auto framed = run(lean, "lightened-cropped.mp4", ClipExporter::Outcome::Lightened); QVERIFY(!framed.isEmpty());
+        ClipReader framedReader(framed, false); QCOMPARE(framedReader.info().size, QSize(160, 96));
+        QCOMPARE(digest(m_source), m_digest);
+
+        // The editor offers the choice, says what it does, keeps it from one clip to the next, and exports that way.
+        ClipEditor editor; editor.setAttribute(Qt::WA_DontShowOnScreen); editor.resize(1050, 740); editor.show(); editor.openClip(m_source);
+        auto* start = editor.findChild<QDoubleSpinBox*>("trim-start"); QTRY_VERIFY_WITH_TIMEOUT(start->isEnabled(), 5000);
+        auto* weight = editor.findChild<Segmented*>("export-weight"); auto* said = editor.findChild<QLabel*>("export-weight-summary"); auto* summary = editor.findChild<QLabel*>("export-cut-summary");
+        QVERIFY(weight); QVERIFY(said); QVERIFY(weight->isEnabled()); QCOMPARE(weight->currentIndex(), 0); QVERIFY(said->isHidden()); QVERIFY2(weight->toolTip().contains(QStringLiteral("rien ne se voit")), qPrintable(weight->toolTip()));
+        start->setValue((key / 1000 + 400) / 1000.0);
+        QSignalSpy chosen(&editor, &ClipEditor::lightenChosen); weight->setCurrentIndex(1); QCOMPARE(chosen.size(), 1); QCOMPARE(chosen.first().first().toBool(), true);
+        QVERIFY2(summary->text().contains(QStringLiteral("image choisie")), qPrintable(summary->text())); QVERIFY(said->isVisible()); QVERIFY2(said->text().contains(QStringLiteral("plutôt qu'en qualité maximale")), qPrintable(said->text()));
+        auto* exporter = editor.findChild<ClipExporter*>(); QSignalSpy done(exporter, &ClipExporter::completed), failed(exporter, &ClipExporter::failed); QString error;
+        const auto fromEditor = m_directory.filePath("lightened-editor.mp4"); QVERIFY2(editor.exportTo(fromEditor, error), qPrintable(error)); QTRY_VERIFY_WITH_TIMEOUT(!done.isEmpty() || !failed.isEmpty(), 60000); QVERIFY2(failed.isEmpty(), failed.isEmpty() ? "" : qPrintable(failed.first().first().toString()));
+        QVERIFY(exporter->outcome() == ClipExporter::Outcome::Lightened || exporter->outcome() == ClipExporter::Outcome::AlreadyLight); QVERIFY(QFileInfo(fromEditor).size() > 0);
+        if (auto* dialog = editor.findChild<QDialog*>("export-dialog")) dialog->accept();
+        // Exported one way, the same edit may be exported the other way.
+        auto* button = editor.findChild<QPushButton*>("export-clip"); QTRY_VERIFY(!exporter->running()); QVERIFY(!button->isEnabled()); weight->setCurrentIndex(0); QVERIFY(button->isEnabled());
+        editor.setLighten(true); QCOMPARE(weight->currentIndex(), 1); QCOMPARE(chosen.size(), 2);
+        editor.suspend();
+    }
+    // What exports the clip follows the height of the window, and compressing is one way of exporting it.
+    void placesTheExportByTheWindowAndCompressesFromIt() {
+        ClipEditor editor; editor.resize(1100, 950); editor.show(); QVERIFY(QTest::qWaitForWindowExposed(&editor)); editor.openClip(m_source); QTRY_VERIFY_WITH_TIMEOUT(editor.ready(), 5000);
+        auto* format = editor.findChild<Segmented*>("export-format"); auto* weight = editor.findChild<Segmented*>("export-weight"); auto* button = editor.findChild<QPushButton*>("export-clip"); auto* foot = editor.findChild<QWidget*>("inspectorFooter");
+        QVERIFY(format); QVERIFY(weight); QVERIFY(button); QVERIFY(foot); QVERIFY(!editor.findChild<QPushButton*>("compress-editor")->isVisible()); QVERIFY(!editor.findChild<QCheckBox*>("export-compress"));
+        QTRY_VERIFY(foot->isAncestorOf(format)); QVERIFY(foot->isAncestorOf(weight)); QVERIFY(foot->isAncestorOf(button)); QTRY_VERIFY(button->isVisible() && format->isVisible());
+        QTest::qWait(60); editor.grab().save(previewPath("editor-export-foot.png"));
+        // A low window keeps the pages of the side: what exports goes back to the bar of the title.
+        editor.resize(1500, 600); QTRY_VERIFY(!foot->isAncestorOf(format)); QVERIFY(!foot->isAncestorOf(button)); QTRY_VERIFY(button->isVisible()); QTest::qWait(60); editor.grab().save(previewPath("editor-export-title.png"));
+        editor.resize(1100, 950); QTRY_VERIFY(foot->isAncestorOf(format));
+        // The three weights keep their whole names, in the narrower side of a smaller window too.
+        for (const int width : {1500, 1100}) { editor.resize(width, 950); QTest::qWait(120); for (auto* option : weight->findChildren<QPushButton*>()) QVERIFY2(option->width() >= option->sizeHint().width(), qPrintable(QStringLiteral("%1 : %2 < %3").arg(option->text()).arg(option->width()).arg(option->sizeHint().width()))); }
+        editor.resize(1500, 950); QTest::qWait(60);
+        // Nothing was changed: a clip cannot be exported at its weight, but it can be compressed.
+        QSignalSpy kept(&editor, &ClipEditor::lightenChosen); weight->setCurrentIndex(1); QCOMPARE(kept.size(), 1);
+        weight->setCurrentIndex(0); QCOMPARE(kept.size(), 2); QVERIFY(!button->isEnabled());
+        weight->setCurrentIndex(2); QCOMPARE(kept.size(), 2); QVERIFY(format->isEnabled()); QVERIFY(button->isEnabled()); QCOMPARE(button->text(), QStringLiteral("Exporter le clip"));
+        QTest::qWait(60); editor.grab().save(previewPath("editor-export-compress.png"));
+        QSignalSpy compression(&editor, &ClipEditor::discordRequested); button->click(); QCOMPARE(compression.size(), 1);
+        // A GIF has no weight: the export makes the GIF, and the clip finds its choice again.
+        format->setCurrentIndex(1); QVERIFY(!weight->isVisible()); QCOMPARE(button->text(), QStringLiteral("Exporter le GIF")); format->setCurrentIndex(0); QCOMPARE(weight->currentIndex(), 2); QVERIFY(button->isEnabled());
+        weight->setCurrentIndex(0); QVERIFY(!button->isEnabled()); button->click(); QCOMPARE(compression.size(), 1); weight->setCurrentIndex(2);
+        // Leaving while the clip plays never waits for what the reading holds, and the clip opens again at once.
+        auto* player = editor.findChild<ClipPlayer*>(); player->setVolume(0); editor.findChild<QPushButton*>("play-pause")->click(); QTRY_VERIFY_WITH_TIMEOUT(player->snapshot().playing, 3000); QTest::qWait(300);
+        editor.findChild<QPushButton*>("editor-back")->click(); QVERIFY(!player->snapshot().loaded); QTRY_VERIFY_WITH_TIMEOUT(player->idle(), 5000);
+        editor.release(); editor.openClip(m_source); QTRY_VERIFY_WITH_TIMEOUT(player->snapshot().loaded, 5000); QCOMPARE(weight->currentIndex(), 0); editor.suspend(); QVERIFY(player->idle());
+    }
+    // The selection leaves by its bar as by its rows, and what would not play on Discord is named.
+    void dragsTheSelectionByItsBarAndNamesTheClipsThatWouldNotPlay() {
+        QTemporaryDir directory; const auto clips = directory.filePath("clips"); QVERIFY(QDir().mkpath(clips)); const auto plain = QDir(clips).filePath("Clip ordinaire.mp4"); QVERIFY(QFile::copy(m_source, plain));
+        QStringList others; for (const auto& name : {"Premier autre format", "Second autre format"}) { const auto path = QDir(clips).filePath(QString::fromLatin1(name) + ".mp4"); QProcess maker; maker.start(QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe"), {"-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=320x192:r=30:d=1", "-c:v", "mpeg4", path}); QVERIFY(maker.waitForFinished(15000)); QCOMPARE(maker.exitCode(), 0); others.append(path); }
+        ConfigStore store(directory.filePath("config")); auto config = AppConfig::defaults(); config.libraryPath = clips; config.clipSavedSound = false; config.clipSavedNotification = false; QString error; QVERIFY(store.save(config, error));
+        MainWindow window(directory.filePath("config")); window.setAttribute(Qt::WA_DontShowOnScreen); window.show(); auto* list = window.findChild<ClipListView*>("clip-library"); QTRY_COMPARE_WITH_TIMEOUT(clipPaths(list).size(), 3, 5000);
+        QList<QUrl> carried; int drags = 0; list->setFileDrag([&](QWidget*, const QList<QUrl>& urls) { carried = urls; ++drags; return true; });
+        list->selectPaths({plain, others[0], others[1]}); auto* bar = window.findChild<QWidget*>("library-selection-bar"); QVERIFY(bar->isVisible());
+        const auto mouse = [&](QEvent::Type type, const QPoint& at, Qt::MouseButton button, Qt::MouseButtons held) { QMouseEvent event(type, QPointF(at), QPointF(bar->mapToGlobal(at)), button, held, Qt::NoModifier); QCoreApplication::sendEvent(bar, &event); };
+        // A click on the bar, or a move too short to be a drag, carries nothing.
+        mouse(QEvent::MouseButtonPress, {300, 28}, Qt::LeftButton, Qt::LeftButton); mouse(QEvent::MouseMove, {301, 28}, Qt::NoButton, Qt::LeftButton); mouse(QEvent::MouseButtonRelease, {301, 28}, Qt::LeftButton, Qt::NoButton); QCOMPARE(drags, 0);
+        mouse(QEvent::MouseMove, {340, 28}, Qt::NoButton, Qt::NoButton); QCOMPARE(drags, 0);
+        // Held and moved, it carries the whole selection, once.
+        mouse(QEvent::MouseButtonPress, {300, 28}, Qt::LeftButton, Qt::LeftButton); mouse(QEvent::MouseMove, {340, 28}, Qt::NoButton, Qt::LeftButton); mouse(QEvent::MouseMove, {380, 28}, Qt::NoButton, Qt::LeftButton); mouse(QEvent::MouseButtonRelease, {380, 28}, Qt::LeftButton, Qt::NoButton);
+        QCOMPARE(drags, 1); QCOMPARE(carried.size(), 3);
+        // The warning names the two clips concerned, and only them, then leaves by itself.
+        const auto toast = [&] { QWidget* last = nullptr; for (auto* candidate : window.findChildren<QWidget*>("toast")) if (candidate->isVisible() && candidate->findChild<QLabel*>("toast-title")->text().contains("H.264")) last = candidate; return last; };
+        auto* warning = toast(); QVERIFY(warning); QCOMPARE(warning->findChild<QLabel*>("toast-title")->text(), QStringLiteral("2 clips ne sont pas en H.264")); const auto said = warning->findChild<QLabel*>("toast-text")->text();
+        QVERIFY2(said.contains("Premier autre format") && said.contains("Second autre format") && said.contains("MPEG4") && !said.contains("Clip ordinaire"), qPrintable(said));
+        auto* leaving = warning->findChild<QTimer*>(); QVERIFY(leaving); QVERIFY(leaving->isActive()); QCOMPARE(leaving->interval(), 15000); QVERIFY(warning->grab().save(previewPath("lab-share-warning.png")));
+        // One clip among several is said to be one of the selection.
+        list->selectPaths({plain, others[0]}); emit list->fileDragStarted(2, 0); bool found = false; for (auto* candidate : window.findChildren<QWidget*>("toast")) found |= candidate->findChild<QLabel*>("toast-title")->text() == QStringLiteral("Un clip de la sélection est en MPEG4"); QVERIFY(found);
+    }
+    // The window opens at the height of that layout, whatever the clip that is opened in it.
+    void opensTheWindowAtTheHeightOfItsUsualLayout() {
+        QTemporaryDir directory; const auto clip = directory.filePath("clip.mp4"); QVERIFY(QFile::copy(m_source, clip));
+        ConfigStore store(directory.filePath("config")); auto config = AppConfig::defaults(); config.libraryPath = directory.path(); config.clipSavedSound = false; config.clipSavedNotification = false; QString error; QVERIFY(store.save(config, error));
+        MainWindow window(directory.filePath("config")); window.setAttribute(Qt::WA_DontShowOnScreen); window.show(); QVERIFY(window.height() > 820);
+        auto* library = window.findChild<ClipListView*>("clip-library"); QTRY_COMPARE_WITH_TIMEOUT(clipPaths(library), QStringList{clip}, 3000); emit library->openRequested(clip);
+        auto* editor = window.findChild<ClipEditor*>(); QTRY_VERIFY_WITH_TIMEOUT(editor->ready(), 5000);
+        auto* foot = editor->findChild<QWidget*>("inspectorFooter"); auto* format = editor->findChild<Segmented*>("export-format"); auto* button = editor->findChild<QPushButton*>("export-clip");
+        auto* bar=editor->findChild<QWidget*>("editor-back")->parentWidget();
+        auto* share=editor->findChild<QWidget*>("editor-discord");
+        QVERIFY(foot && share && editor->width()>=1260);
+        QTRY_VERIFY_WITH_TIMEOUT(bar->isAncestorOf(format) && bar->isAncestorOf(button) && bar->isAncestorOf(share), 3000);
+        QVERIFY(share->isVisible() && share->geometry().right()<button->geometry().left());
+        editor->suspend();
+    }
+    // What the noise reduction reads in a track before cleaning it.
+    void findsTheHumOfTheMainsAndTheSilencesOfATrack() {
+        const auto track = [](double mains, double hum, bool sameEars) {
+            QRandomGenerator random(7); std::vector<qint16> stereo(size_t(48000 * 8) * 2);
+            for (size_t frame = 0; frame < stereo.size() / 2; ++frame) {
+                const double line = hum * std::sin(2 * 3.141592653589793 * mains * double(frame) / 48000) + hum / 3 * std::sin(4 * 3.141592653589793 * mains * double(frame) / 48000);
+                stereo[frame * 2] = qint16(line + random.bounded(-40, 41)); stereo[frame * 2 + 1] = sameEars ? stereo[frame * 2] : qint16(line / 2 + random.bounded(-900, 901));
+            }
+            return stereo;
+        };
+        auto heard = track(50, 500, true); auto traits = soundTraits(heard.data(), qint64(heard.size() / 2));
+        QVERIFY(traits.sameChannels); QCOMPARE(traits.mainsHz, 50); QVERIFY(traits.humHz.contains(50)); QVERIFY(traits.humHz.contains(100)); QVERIFY(humFilter(traits).contains("bandreject=f=50:"));
+        heard = track(60, 500, true); traits = soundTraits(heard.data(), qint64(heard.size() / 2)); QCOMPARE(traits.mainsHz, 60); QVERIFY(traits.humHz.contains(120));
+        // Nothing to take out of a track without a hum: its sound is left alone.
+        heard = track(50, 0, true); traits = soundTraits(heard.data(), qint64(heard.size() / 2)); QVERIFY(traits.humHz.isEmpty()); QVERIFY(humFilter(traits).isEmpty());
+        heard = track(50, 0, false); QVERIFY(!soundTraits(heard.data(), qint64(heard.size() / 2)).sameChannels);
+        // The silences are told from the voice, wherever the two are in level.
+        std::vector<qint16> speech(48000 * 4); QRandomGenerator random(3);
+        for (size_t at = 0; at < speech.size(); ++at) speech[at] = qint16(random.bounded(-8, 9) + (at % 48000 < 24000 ? 3000 * std::sin(0.05 * double(at)) : 0));
+        const double threshold = silenceThreshold(speech.data(), qint64(speech.size()), 1); QVERIFY2(threshold > 0.002 && threshold < 0.03, qPrintable(QString::number(threshold)));
+    }
+    // A level for a track, heard before the export, given back at will, and applied once only.
+    void reducesTheNoiseOfATrackOnceAndCanGiveItBack() {
+        if (!denoiserAvailable()) QSKIP("deep-filter.exe n'est pas à côté des tests.");
+        setDenoiseFolder(m_directory.filePath("denoise"));
+        // A microphone that hisses and hums at 50 Hz, and a game that plays a tone.
+        const auto noisy = m_directory.filePath("Micro bruyant.mp4"); QProcess maker;
+        maker.start(QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe"), {"-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=320x192:r=30:d=6",
+            "-filter_complex", "anoisesrc=a=0.03:r=48000:d=6[n];sine=f=50:r=48000:d=6,volume=0.6[h];[n][h]amix=inputs=2:normalize=0,aformat=channel_layouts=stereo[m];sine=f=440:r=48000:d=6,aformat=channel_layouts=stereo[g]",
+            "-map", "0:v", "-map", "[m]", "-map", "[g]", "-c:v", "libopenh264", "-c:a", "aac", "-b:a", "192k", "-metadata:s:a:0", "handler_name=Micro", "-metadata:s:a:1", "handler_name=Jeu", noisy});
+        QVERIFY(maker.waitForFinished(20000)); QVERIFY2(maker.exitCode() == 0, maker.readAllStandardError().constData());
+        ClipInfo info; { ClipReader reader(noisy, false); info = reader.info(); } QCOMPARE(info.audio.size(), 2); const int micro = info.audio[0].stream;
+        const auto clean = [&](TrackDenoise mode) { TrackDenoiser denoiser; QSignalSpy done(&denoiser, &TrackDenoiser::finished), failed(&denoiser, &TrackDenoiser::failed); denoiser.request(info, micro, mode); QTRY_VERIFY_WITH_TIMEOUT(!done.isEmpty() || !failed.isEmpty(), 40000); QVERIFY2(failed.isEmpty(), failed.isEmpty() ? "" : qPrintable(failed.first().at(3).toString())); };
+        const auto level = [&](const QString& path, const QList<TrackEdit>& tracks) { ClipReader reader(path, false); const auto mixed = samples(reader, tracks); double sum = 0; for (const float value : mixed) sum += value * value; return std::sqrt(sum / double(mixed.size())); };
+        auto edit = defaultEdit(info); const QList<TrackEdit> rawTrack{edit.tracks[0]}; const double before = level(noisy, rawTrack);
+        clean(TrackDenoise::Normal); QVERIFY(denoisedTrackReady(noisy, micro, TrackDenoise::Normal)); QVERIFY(!denoisedTrackReady(noisy, micro, TrackDenoise::Strong));
+        DenoisedSound sound; QVERIFY(sound.open(denoisedTrackPath(noisy, micro, TrackDenoise::Normal))); QVERIFY(qAbs(sound.frames() - 48000 * 6) <= 480);
+        // The player reads the cleaned sound; the ronflement and the hiss are gone from it, and the other track did not change.
+        auto normalTrack = rawTrack; normalTrack[0].denoise = TrackDenoise::Normal; const double normal = level(noisy, normalTrack); QVERIFY2(normal < before / 4, qPrintable(QStringLiteral("%1 -> %2").arg(before).arg(normal)));
+        { ClipReader reader(noisy, false); QVERIFY(amplitude(samples(reader, rawTrack), 50) > 8 * amplitude(samples(reader, normalTrack), 50)); }
+        clean(TrackDenoise::Strong); auto strongTrack = rawTrack; strongTrack[0].denoise = TrackDenoise::Strong; QVERIFY2(level(noisy, strongTrack) < normal, qPrintable(QString::number(level(noisy, strongTrack))));
+        // Kept with the edit, told apart from an edit without it, never copied as it was recorded.
+        edit.tracks[0].denoise = TrackDenoise::Normal; edit.separateTracks = true; ClipEdit read; QVERIFY(editFromJson(editToJson(edit), read)); QCOMPARE(int(read.tracks[0].denoise), int(TrackDenoise::Normal)); QVERIFY(sameClipEdits(read, edit)); QVERIFY(!sameClipEdits(edit, defaultEdit(info)));
+        { auto plain = editToJson(defaultEdit(info)).value("tracks").toArray().first().toObject(); QVERIFY(!plain.contains("denoise")); }
+        QVERIFY(!planEditorExport(info, edit, false).copiedTracks.contains(micro)); QVERIFY(planEditorExport(info, edit, false).copiedTracks.contains(info.audio[1].stream));
+        const auto write = [&](const ClipInfo& from, const ClipEdit& what, const QString& name) -> QString { ClipExporter exporter; QSignalSpy done(&exporter, &ClipExporter::completed), failed(&exporter, &ClipExporter::failed); ClipExportOptions keep; keep.keepQuality = true; QString error; const auto path = m_directory.filePath(name);
+            if (!exporter.start(from, what, path, error, {"libopenh264"}, keep)) { QTest::qFail(qPrintable(error), __FILE__, __LINE__); return {}; } QElapsedTimer timeout; timeout.start(); while (done.isEmpty() && failed.isEmpty() && timeout.elapsed() < 30000) QTest::qWait(20); return done.isEmpty() ? QString() : path; };
+        const auto exportedClip = write(info, edit, "Micro nettoyé.mp4"); QVERIFY(!exportedClip.isEmpty()); ClipInfo cleaned; { ClipReader reader(exportedClip, false); cleaned = reader.info(); }
+        // The track copied as it is comes first in the file: each one is found by its name.
+        QCOMPARE(cleaned.audio.size(), 2); const int voice = cleaned.audio[0].name == QLatin1String("Micro") ? 0 : 1, game = 1 - voice;
+        QCOMPARE(cleaned.audio[voice].name, QString("Micro")); QVERIFY(cleaned.audio[voice].denoised); QVERIFY(!cleaned.audio[game].denoised); QVERIFY(level(exportedClip, {defaultEdit(cleaned).tracks[voice]}) < before / 4);
+        // Once only: the exported track cannot be cleaned again, and stays marked when the clip is exported once more.
+        auto again = defaultEdit(cleaned); again.tracks[voice].denoise = TrackDenoise::Normal; QVERIFY(!validateEdit(cleaned, again).isEmpty()); again.tracks[voice].denoise = TrackDenoise::None; again.tracks[game].denoise = TrackDenoise::Normal; QVERIFY(validateEdit(cleaned, again).isEmpty());
+        auto trimmed = defaultEdit(cleaned); trimmed.endMs = 4000; trimmed.separateTracks = true; const auto second = write(cleaned, trimmed, "Micro nettoyé encore.mp4"); QVERIFY(!second.isEmpty());
+        { ClipReader reader(second, false); const auto tracks = reader.info().audio; QCOMPARE(tracks.size(), 2); for (const auto& track : tracks) QCOMPARE(track.denoised, track.name == QLatin1String("Micro")); }
+        // In the editor: a level ready is heard at once, « Aucune » gives the track back, another level is made while the export waits.
+        ClipEditor editor; editor.resize(1400, 900); editor.openClip(noisy); QTRY_VERIFY_WITH_TIMEOUT(editor.ready(), 5000);
+        auto* first = editor.findChild<Segmented*>(QStringLiteral("track-noise-%1").arg(micro)); auto* other = editor.findChild<Segmented*>(QStringLiteral("track-noise-%1").arg(info.audio[1].stream)); QVERIFY(first); QVERIFY(other);
+        auto* exportButton = editor.findChild<QPushButton*>("export-clip"); QVERIFY(exportButton);
+        editor.findChild<Segmented*>("editor-tabs")->setCurrentIndex(2); editor.show(); QVERIFY(QTest::qWaitForWindowExposed(&editor));
+        first->setCurrentIndex(1); QCOMPARE(int(editor.currentEdit().tracks[0].denoise), int(TrackDenoise::Normal)); QVERIFY(exportButton->isEnabled());
+        first->setCurrentIndex(2); QCOMPARE(int(editor.currentEdit().tracks[0].denoise), int(TrackDenoise::Strong));
+        QTest::qWait(60); editor.grab().save(previewPath("editor-noise-reduction.png"));
+        // Every level keeps its whole name, in the narrower side of a small window too.
+        editor.resize(1000, 720); QTest::qWait(120); for (auto* level : first->findChildren<QPushButton*>()) QVERIFY2(level->width() >= level->sizeHint().width(), qPrintable(QStringLiteral("%1 : %2 < %3").arg(level->text()).arg(level->width()).arg(level->sizeHint().width())));
+        editor.grab().save(previewPath("editor-noise-reduction-small.png")); editor.resize(1400, 900); QTest::qWait(60);
+        first->setCurrentIndex(0); QCOMPARE(int(editor.currentEdit().tracks[0].denoise), int(TrackDenoise::None)); QVERIFY(sameClipEdits(editor.currentEdit(), defaultEdit(info)));
+        other->setCurrentIndex(1); QCOMPARE(int(editor.currentEdit().tracks[1].denoise), int(TrackDenoise::None)); QVERIFY(!exportButton->isEnabled());
+        QTest::qWait(60); editor.grab().save(previewPath("editor-noise-reduction-busy.png"));
+        auto* stop = editor.findChild<QPushButton*>(QStringLiteral("track-noise-stop-%1").arg(info.audio[1].stream)); QVERIFY(stop); QVERIFY(!stop->isHidden()); stop->click(); QCOMPARE(other->currentIndex(), 0); QVERIFY(stop->isHidden());
+        other->setCurrentIndex(1); QTRY_COMPARE_WITH_TIMEOUT(int(editor.currentEdit().tracks[1].denoise), int(TrackDenoise::Normal), 40000); QVERIFY(exportButton->isEnabled());
+        editor.undo(); QCOMPARE(int(editor.currentEdit().tracks[1].denoise), int(TrackDenoise::None)); QCOMPARE(other->currentIndex(), 0);
+        // An exported clip says its track was already cleaned, and offers no level for it.
+        editor.openClip(exportedClip); QTRY_VERIFY_WITH_TIMEOUT(editor.ready(), 5000);
+        auto* doneTrack = editor.findChild<Segmented*>(QStringLiteral("track-noise-%1").arg(cleaned.audio[voice].stream)); QVERIFY(doneTrack); QVERIFY(doneTrack->isHidden());
+        QVERIFY(editor.findChild<QLabel*>(QStringLiteral("track-noise-state-%1").arg(cleaned.audio[voice].stream))->text().contains(QStringLiteral("déjà été réduit"))); QVERIFY(!editor.findChild<Segmented*>(QStringLiteral("track-noise-%1").arg(cleaned.audio[game].stream))->isHidden());
+        editor.suspend();
+    }
+    // A passage is removed and the edit is kept from one launch to the next.
+    void removesPassagesAndKeepsTheEditFromOneLaunchToTheNext() {
+        QVERIFY(m_info.keyframesUs.size() >= 2); const qint64 length = m_info.durationMs, keyUs = m_info.keyframesUs[1], key = keyUs / 1000;
+        QVERIFY2(key >= 1000 && key + 300 < length, qPrintable(QStringLiteral("%1 / %2").arg(key).arg(length)));
+        // A removed passage leaves two spans, shortens the result, and stays apart from both ends and from the others.
+        auto edit = defaultEdit(m_info); edit.separateTracks = true; edit.cuts = {{500, key}};
+        QCOMPARE(keptSpans(edit).size(), 2); QCOMPARE(keptDuration(edit), length - (key - 500)); QVERIFY2(validateEdit(m_info, edit).isEmpty(), qPrintable(validateEdit(m_info, edit)));
+        auto bad = edit; bad.cuts = {{20, key}}; QVERIFY(!validateEdit(m_info, bad).isEmpty()); bad.cuts = {{500, 900}, {920, key}}; QVERIFY(!validateEdit(m_info, bad).isEmpty()); bad.cuts = {{500, length - 10}}; QVERIFY(!validateEdit(m_info, bad).isEmpty());
+        QVERIFY(!sameClipEdits(edit, defaultEdit(m_info)));
+        // Kept as it is written, it is read back the same.
+        ClipEdit read; QVERIFY(editFromJson(editToJson(edit), read)); QVERIFY(sameClipEdits(read, edit)); QCOMPARE(read.cuts, edit.cuts);
+        QVERIFY(!editFromJson(QJsonObject{{"crop", 3}}, read));
+        // An edit kept by an earlier trial copy, with its upright frame over a blurred copy, is read as the edit it is without it.
+        { auto old = editToJson(edit); old.insert("upright", true); ClipEdit kept; QVERIFY(editFromJson(old, kept)); QVERIFY(sameClipEdits(kept, edit)); }
+        // A passage that ends on a picture a copy can start on is removed without loss, and nothing more is kept.
+        auto plan = planEditorExport(m_info, edit, false); QVERIFY(plan.copyVideo); QVERIFY(!plan.startMoves); QCOMPARE(plan.parts.size(), 2); QCOMPARE(plan.parts[1].startUs, keyUs); QCOMPARE(plan.extraUs, qint64(0)); QCOMPARE(plan.cutsKept, 0);
+        // One that ends before it: a copy starts again on the picture before, which here keeps the passage whole; to the frame, the video is encoded.
+        auto loose = edit; loose.cuts = {{300, key - 300}};
+        plan = planEditorExport(m_info, loose, false); QVERIFY(plan.copyVideo); QVERIFY(plan.startMoves); QCOMPARE(plan.parts.size(), 1); QCOMPARE(plan.cutsKept, 1); QCOMPARE(plan.extraUs, (key - 300 - 300) * 1000);
+        plan = planEditorExport(m_info, loose, true); QVERIFY(!plan.copyVideo); QCOMPARE(plan.parts.size(), 2); QVERIFY(plan.copiedTracks.isEmpty());
+        const auto run = [&](const ClipEdit& what, const QString& name, ClipExportOptions options, ClipExporter::Outcome expected) -> QString {
+            ClipExporter exporter; QSignalSpy done(&exporter, &ClipExporter::completed), failed(&exporter, &ClipExporter::failed); QString error;
+            const auto path = m_directory.filePath(name); if (!exporter.start(m_info, what, path, error, {"libopenh264"}, options)) { QTest::qFail(qPrintable(error), __FILE__, __LINE__); return {}; }
+            QElapsedTimer timeout; timeout.start(); while (done.isEmpty() && failed.isEmpty() && timeout.elapsed() < 30000) QTest::qWait(20);
+            if (done.isEmpty()) { QTest::qFail(qPrintable(failed.isEmpty() ? QString("Export timed out") : failed.first().first().toString()), __FILE__, __LINE__); return {}; }
+            if (exporter.outcome() != expected) { QTest::qFail(qPrintable(QStringLiteral("outcome %1").arg(int(exporter.outcome()))), __FILE__, __LINE__); return {}; }
+            return path;
+        };
+        ClipExportOptions keep; keep.keepQuality = true;
+        // Copied: the pictures of both parts are those of the original, the removed ones are gone, and no folder of parts is left.
+        const auto source = packetSums(m_source, "v:0"); const int keyFrame = int(qRound(key / 1000.0 * m_info.fps));
+        const auto copied = run(edit, "lab-cut-copy.mp4", keep, ClipExporter::Outcome::Copied); QVERIFY(!copied.isEmpty());
+        const auto copiedVideo = packetSums(copied, "v:0"); QVERIFY(copiedVideo.size() > 10);
+        const int firstPart = int(copiedVideo.indexOf(source[keyFrame])); QVERIFY2(firstPart >= 14 && firstPart <= 16, qPrintable(QString::number(firstPart)));
+        QCOMPARE(copiedVideo.mid(0, firstPart), source.mid(0, firstPart)); QCOMPARE(copiedVideo.mid(firstPart), source.mid(keyFrame, copiedVideo.size() - firstPart));
+        { ClipReader reader(copied, false); QVERIFY2(std::abs(reader.info().durationMs - keptDuration(edit)) < 120, qPrintable(QString::number(reader.info().durationMs))); QCOMPARE(reader.info().audio.size(), 3); }
+        QVERIFY(QDir(m_directory.path()).entryList({".clipsapp-parts-*"}, QDir::Dirs | QDir::Hidden).isEmpty());
+        // To the frame: encoded in one go, the parts end to end, each track with them.
+        ClipExportOptions exact = keep; exact.exactStart = true;
+        const auto encoded = run(loose, "lab-cut-exact.mp4", exact, ClipExporter::Outcome::Encoded); QVERIFY(!encoded.isEmpty());
+        { ClipReader reader(encoded, false); QVERIFY2(std::abs(reader.info().durationMs - keptDuration(loose)) < 120, qPrintable(QString::number(reader.info().durationMs))); QCOMPARE(reader.info().audio.size(), 3); QCOMPARE(reader.info().size, m_info.size); }
+        // The same edit as a GIF, or as its sound alone: neither is a clip, and each has its own kind of file.
+        ClipExportOptions gif; gif.kind = ClipExportOptions::Kind::Gif;
+        const auto animated = run(edit, "lab.gif", gif, ClipExporter::Outcome::Encoded); QVERIFY(!animated.isEmpty());
+        { QFile file(animated); QVERIFY(file.open(QIODevice::ReadOnly)); QCOMPARE(file.read(6), QByteArray("GIF89a")); QVERIFY(file.size() > 1000); }
+        ClipExportOptions sound; sound.kind = ClipExportOptions::Kind::Sound;
+        const auto heard = run(edit, "lab.m4a", sound, ClipExporter::Outcome::Encoded); QVERIFY(!heard.isEmpty()); QVERIFY(packetSums(heard, "a:0").size() > 20); QVERIFY(packetSums(heard, "v:0").isEmpty());
+        { ClipExporter exporter; QString error; QVERIFY(!exporter.start(m_info, edit, m_directory.filePath("lab-wrong.mp4"), error, {"libopenh264"}, gif)); QVERIFY2(error.contains("GIF"), qPrintable(error));
+          auto silent = edit; for (auto& track : silent.tracks) track.muted = true; QVERIFY(!exporter.start(m_info, silent, m_directory.filePath("lab-silent.m4a"), error, {"libopenh264"}, sound)); QVERIFY2(error.contains(QStringLiteral("audible")), qPrintable(error)); }
+        QCOMPARE(digest(m_source), m_digest);
+
+        // Played, the clip goes from the start of a removed passage to its end; paused, it can be shown inside it.
+        {
+            ClipPlayer player(nullptr, false); player.load(m_source); QTRY_VERIFY_WITH_TIMEOUT(player.snapshot().loaded, 5000);
+            auto skipping = defaultEdit(m_info); skipping.cuts = {{500, key}}; player.setEdit(skipping); player.seek(700); QTRY_COMPARE_WITH_TIMEOUT(player.snapshot().positionMs, qint64(700), 3000);
+            player.seek(400); QTRY_COMPARE_WITH_TIMEOUT(player.snapshot().positionMs, qint64(400), 3000); player.setPlaying(true);
+            bool inside = false; QElapsedTimer watch; watch.start();
+            while (watch.elapsed() < 4000) { const auto at = player.snapshot().positionMs; inside |= at > 560 && at < key - 40; if (at >= key + 100) break; QTest::qWait(3); }
+            QVERIFY2(!inside, "the removed passage was played"); QVERIFY(player.snapshot().positionMs >= key + 100);
+            player.close();
+        }
+        // The timeline: a removed passage is given back by its arrow, its ends are dragged, and the start stops short of it; a bookmark clicked brings the clip there.
+        {
+            ClipTimeline timeline; timeline.setAttribute(Qt::WA_DontShowOnScreen); timeline.resize(816, 250); auto shown = defaultEdit(m_info); shown.cuts = {{length / 5, length * 3 / 5}}; timeline.setClip(m_info, shown); timeline.show();
+            QSignalSpy cuts(&timeline, &ClipTimeline::cutsChanged), trimmed(&timeline, &ClipTimeline::trimChanged), sought(&timeline, &ClipTimeline::seekRequested);
+            // The lane goes from x = 220 to x = 803: the passage from 336.6 to 569.8, its arrow in the middle.
+            QTest::mousePress(&timeline, Qt::LeftButton, Qt::NoModifier, {566, 50}); QTest::mouseMove(&timeline, {600, 50}); QTest::mouseRelease(&timeline, Qt::LeftButton, Qt::NoModifier, {600, 50});
+            QVERIFY(!cuts.isEmpty()); auto moved = cuts.last().first().value<QList<ClipCut>>(); QCOMPARE(moved.size(), 1); QCOMPARE(moved[0].fromMs, length / 5);
+            QVERIFY2(std::abs(moved[0].toMs - (length * 3 / 5 + qRound64(34 / 583.0 * length))) < 25, qPrintable(QString::number(moved[0].toMs))); QCOMPARE(sought.last().first().toLongLong(), moved[0].toMs);
+            QTest::mousePress(&timeline, Qt::LeftButton, Qt::NoModifier, {214, 50}); QTest::mouseMove(&timeline, {500, 50}); QTest::mouseRelease(&timeline, Qt::LeftButton, Qt::NoModifier, {500, 50});
+            QVERIFY(!trimmed.isEmpty()); QCOMPARE(trimmed.last()[0].toLongLong(), length / 5 - 50);
+            timeline.setMarks({length / 2}); QTest::mouseClick(&timeline, Qt::LeftButton, Qt::NoModifier, {514, 8}); QCOMPARE(sought.last().first().toLongLong(), length / 2);
+            const double middle = (220 + 583.0 * (length / 5) / length + 220 + 583.0 * moved[0].toMs / length) / 2;
+            QTest::mouseClick(&timeline, Qt::LeftButton, Qt::NoModifier, {qRound(middle), 50}); QVERIFY(cuts.last().first().value<QList<ClipCut>>().isEmpty());
+        }
+        // The editor: a passage is removed from the image shown, undone and redone; a shape is a step like another; a bookmark is set and removed.
+        const auto drafts = m_directory.filePath("lab-drafts.json");
+        {
+            ClipEditor editor; editor.setAttribute(Qt::WA_DontShowOnScreen); editor.resize(1250, 800); editor.setDraftsFile(drafts); editor.show(); editor.setMarks({1500}); editor.openClip(m_source);
+            auto* start = editor.findChild<QDoubleSpinBox*>("trim-start"); QTRY_VERIFY_WITH_TIMEOUT(start->isEnabled(), 5000);
+            auto* remove = editor.findChild<QPushButton*>("cut-here"); auto* undo = editor.findChild<QPushButton*>("editor-undo"); auto* redo = editor.findChild<QPushButton*>("editor-redo"); auto* summary = editor.findChild<QLabel*>("cuts-summary");
+            auto* shape = editor.findChild<QPushButton*>("crop-ratio-2"); auto* mark = editor.findChild<QPushButton*>("mark-here");
+            QVERIFY(remove && undo && redo && summary && shape && mark); QVERIFY(!editor.findChild<QWidget*>("crop-vertical-mode")); QVERIFY(!editor.findChild<QWidget*>("export-fade")); QVERIFY(remove->isVisible()); QVERIFY(undo->isVisible()); QVERIFY(!undo->isEnabled());
+            { auto* format = editor.findChild<Segmented*>("export-format"); auto* button = editor.findChild<QPushButton*>("export-clip"); auto* weight = editor.findChild<Segmented*>("export-weight"); QVERIFY(format && format->isVisible());
+              QVERIFY(!button->isEnabled()); format->setCurrentIndex(1); QCOMPARE(button->text(), QStringLiteral("Exporter le GIF")); QVERIFY(button->isEnabled()); QVERIFY(!weight->isVisible()); QVERIFY(editor.findChild<QLabel*>("export-format-summary")->isVisible());
+              format->setCurrentIndex(2); QCOMPARE(button->text(), QStringLiteral("Exporter le son")); QVERIFY(button->isEnabled());
+              format->setCurrentIndex(0); QCOMPARE(button->text(), QStringLiteral("Exporter le clip")); QVERIFY(!button->isEnabled()); QVERIFY(weight->isVisible()); } QVERIFY(!editor.touched());
+            editor.showPosition(600); QTRY_COMPARE_WITH_TIMEOUT(editor.position(), qint64(600), 3000); remove->click();
+            QCOMPARE(editor.currentEdit().cuts.size(), 1); QCOMPARE(editor.currentEdit().cuts[0].fromMs, qint64(600)); QVERIFY(editor.currentEdit().cuts[0].toMs >= 650); QVERIFY(summary->isVisible()); QCOMPARE(summary->text(), QStringLiteral("1 passage retiré"));
+            // The passage ends where it was set, to the frame: no key picture pulls its end any more.
+            QCOMPARE(editor.currentEdit().cuts[0].toMs, qint64(1100)); QVERIFY(editor.touched()); QVERIFY(undo->isEnabled());
+            const auto withCut = editor.currentEdit(); editor.undo(); QVERIFY(editor.currentEdit().cuts.isEmpty()); QVERIFY(summary->isHidden()); QVERIFY(redo->isEnabled()); QVERIFY(!editor.touched());
+            editor.redo(); QCOMPARE(editor.currentEdit().cuts, withCut.cuts); QVERIFY(!redo->isEnabled());
+            // A shape is a step like another: 9:16 cuts the sides off, and is undone and redone.
+            QTest::qWait(750); shape->click(); QCOMPARE(editor.currentEdit().crop.size(), QSize(108, 192)); QVERIFY(shape->isChecked()); QVERIFY(editor.findChild<QLabel*>("export-cut-summary")->isHidden());
+            editor.undo(); QCOMPARE(editor.currentEdit().crop, QRect(QPoint(), m_info.size)); QVERIFY(!shape->isChecked()); editor.redo(); QCOMPARE(editor.currentEdit().crop.size(), QSize(108, 192)); QVERIFY(shape->isChecked());
+            QSignalSpy marks(&editor, &ClipEditor::marksChanged); mark->click(); QCOMPARE(marks.size(), 1); QCOMPARE(marks.last()[1].value<QList<qint64>>(), (QList<qint64>{600, 1500}));
+            mark->click(); QCOMPARE(marks.last()[1].value<QList<qint64>>(), QList<qint64>{1500});
+            QTest::qWait(400); QVERIFY(editor.grab().save(previewPath("lab-editor.png")));
+            // At the least width of the window, the editor still fits.
+            editor.resize(1190, 650); QTest::qWait(100); editor.resize(980, 650); QTest::qWait(200); QCOMPARE(editor.width(), 980); { auto* side = editor.findChild<QWidget*>("inspector"); QVERIFY2(side->width() <= side->parentWidget()->width(), qPrintable(QStringLiteral("%1 / %2").arg(side->width()).arg(side->parentWidget()->width()))); }
+            QVERIFY(editor.grab().save(previewPath("lab-editor-compact.png"))); editor.resize(1250, 800); QTest::qWait(50);
+            editor.suspend(); QVERIFY(QFile::exists(drafts));
+        }
+        // The next launch opens the clip on the edit that was left.
+        {
+            ClipEditor editor; editor.setAttribute(Qt::WA_DontShowOnScreen); editor.resize(1250, 800); editor.setDraftsFile(drafts); editor.show(); editor.openClip(m_source);
+            auto* start = editor.findChild<QDoubleSpinBox*>("trim-start"); QTRY_VERIFY_WITH_TIMEOUT(start->isEnabled(), 5000);
+            QCOMPARE(editor.currentEdit().cuts.size(), 1); QCOMPARE(editor.currentEdit().cuts[0].fromMs, qint64(600)); QCOMPARE(editor.currentEdit().crop.size(), QSize(108, 192)); QVERIFY(editor.touched());
+            QVERIFY(editor.findChild<QPushButton*>("crop-ratio-2")->isChecked());
+            // It is exported as a GIF without becoming a clip of the library, and the edit stays to be exported.
+            auto* exporter = editor.findChild<ClipExporter*>(); QSignalSpy done(exporter, &ClipExporter::completed), failed(exporter, &ClipExporter::failed), asClip(&editor, &ClipEditor::exported); QString error;
+            const auto path = m_directory.filePath("lab-editor.gif"); QVERIFY2(editor.exportOtherTo(ClipExportOptions::Kind::Gif, path, error), qPrintable(error));
+            QTRY_VERIFY_WITH_TIMEOUT(!done.isEmpty() || !failed.isEmpty(), 60000); QVERIFY2(failed.isEmpty(), failed.isEmpty() ? "" : qPrintable(failed.first().first().toString()));
+            QVERIFY(QFile::exists(path)); QVERIFY(asClip.isEmpty()); QVERIFY(editor.touched());
+            auto* reveal = editor.findChild<QPushButton*>("export-reveal"); QVERIFY(reveal); QSignalSpy revealed(&editor, &ClipEditor::revealRequested); reveal->click(); QCOMPARE(revealed.size(), 1); QCOMPARE(revealed.first().first().toString(), path);
+            // Reset, the clip is as it opens; the reset is a step like another.
+            editor.findChild<QPushButton*>("editor-reset")->click(); QVERIFY(editor.currentEdit().cuts.isEmpty()); QVERIFY(!editor.touched()); editor.undo(); QCOMPARE(editor.currentEdit().cuts.size(), 1);
+            editor.suspend();
+        }
+        QCOMPARE(digest(m_source), m_digest);
+    }
     void timelineZoomAndPanKeepCoordinatesPreciseWithoutChangingTheClip() {
         ClipTimeline timeline; timeline.setAttribute(Qt::WA_DontShowOnScreen); timeline.resize(816, 250); timeline.setClip(m_info, defaultEdit(m_info)); timeline.show(); QSignalSpy sought(&timeline, &ClipTimeline::seekRequested);
         const auto span = qRound64(m_info.durationMs / 4.0);
@@ -386,7 +825,7 @@ private slots:
         dialog->findChild<QPushButton*>("compressor-close")->click(); QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(share), 5000); QCOMPARE(digest(original), m_digest);
         window.setPage(MainWindow::Compressor); QTest::qWait(50); QVERIFY(window.grab().save(previewPath("compressor-page.png"))); window.close();
     }
-    void compressorSavesRoomComparesThenReplacesTheOriginalAsItWas() {
+    void compressorSavesRoomSummarizesThenReplacesTheOriginalAsItWas() {
         QTemporaryDir directory; const auto library = directory.filePath("clips"); QVERIFY(QDir().mkpath(library + "/Jeu"));
         // Heavy, as a recording is: the same picture and the same three tracks, at a quality that weighs.
         const auto clip = QDir(library).filePath("Jeu/Partie.mp4"), other = QDir(library).filePath("Jeu/Autre partie.mp4"); QProcess heavy;
@@ -404,24 +843,6 @@ private slots:
         QCOMPARE(digest(clip), original);
         { ClipReader reader(job.output, false); const auto info = reader.info(); QCOMPARE(info.audio.size(), 3); QCOMPARE(info.audio[0].name, QString("Micro")); QCOMPARE(info.size, QSize(960, 576)); QVERIFY(qAbs(info.durationMs - m_info.durationMs) <= 100); QVERIFY(info.compressed); QCOMPARE(info.videoCodec, QString("av1")); QCOMPARE(videoCodecOf(job.output), QString("av1")); QCOMPARE(videoCodecOf(m_source), QString("h264"));
           const auto audio = samples(reader, defaultEdit(info).tracks); QVERIFY(qAbs(amplitude(audio, 330) - 0.12) < 0.015); QVERIFY(qAbs(amplitude(audio, 550) - 0.12) < 0.015); }
-        // The two versions on one picture, the separation where the mouse puts it.
-        CompareView compare; compare.setAttribute(Qt::WA_DontShowOnScreen); compare.resize(880, 560); compare.show(); compare.open(job.source, job.output, job.before, job.after);
-        // The two sides show the same moment at the same scale, or nothing changes on screen.
-        const auto alike = [&] { const auto left = compare.shownBefore(), right = compare.shownAfter(); if (left.isNull() || left.size() != right.size()) return false;
-            const auto a = left.scaled(48, 30).convertToFormat(QImage::Format_Grayscale8), b = right.scaled(48, 30).convertToFormat(QImage::Format_Grayscale8); double difference = 0;
-            for (int y = 0; y < a.height(); ++y) for (int x = 0; x < a.width(); ++x) difference += std::abs(int(a.pixelColor(x, y).value()) - int(b.pixelColor(x, y).value()));
-            return difference / (a.width() * a.height()) < 12; };
-        QTRY_VERIFY_WITH_TIMEOUT(alike(), 8000); const auto fitted = compare.shownBefore().size();
-        auto* picture = compare.findChild<QWidget*>("compare-picture"); QTest::mousePress(picture, Qt::LeftButton, Qt::NoModifier, QPoint(picture->width() / 4, picture->height() / 2)); QTest::mouseRelease(picture, Qt::LeftButton, Qt::NoModifier, QPoint(picture->width() / 4, picture->height() / 2));
-        QVERIFY(qAbs(compare.split() - 0.25) < 0.02); compare.setPlaying(true); QTRY_VERIFY_WITH_TIMEOUT(compare.before()->snapshot().positionMs > 1200, 4000); compare.setPlaying(false); QTRY_VERIFY_WITH_TIMEOUT(!compare.before()->snapshot().loading && alike() && compare.shownBefore().cacheKey() == compare.before()->snapshot().image.cacheKey(), 4000);
-        compare.setVolume(40); QVERIFY(qAbs(compare.before()->volume() - 0.16) < 1e-6);
-        QVERIFY(compare.grab().save(previewPath("compressor-compare.png")));
-        // At 100 %, both sides change scale together, at once, without playing.
-        compare.findChild<Segmented*>("compare-zoom")->setCurrentIndex(1); QTRY_VERIFY_WITH_TIMEOUT(compare.shownBefore().size() != fitted && alike(), 5000); QVERIFY(compare.grab().save(previewPath("compressor-compare-zoom.png")));
-        compare.findChild<Segmented*>("compare-zoom")->setCurrentIndex(0); QTRY_VERIFY_WITH_TIMEOUT(compare.shownBefore().size() == fitted && alike(), 5000);
-        // On the whole screen, and back with Échap.
-        compare.findChild<QPushButton*>("compare-full-screen")->click(); QVERIFY(compare.fullScreen()); QVERIFY(compare.window() != &compare);
-        QTest::keyClick(&compare, Qt::Key_Escape); QVERIFY(!compare.fullScreen()); QCOMPARE(compare.window(), &compare); compare.close();
         // Replaced: same place, same name, same date; the original waits in the trash.
         batch.replace(0, false); QTRY_COMPARE_WITH_TIMEOUT(replaced.size(), 1, 10000); QCOMPARE(batch.jobs().first().state, CompressJob::Replaced);
         QCOMPARE(replaced.first()[0].toString(), clip); QCOMPARE(replaced.first()[1].toString(), clip); QVERIFY(!QFileInfo::exists(job.output));
@@ -473,7 +894,12 @@ private slots:
         auto* selection = window.findChild<QWidget*>("heaviest-selection"); QVERIFY(selection); QVERIFY(selection->isHidden());
         window.findChild<QCheckBox*>("heaviest-check-0")->click(); window.findChild<QCheckBox*>("heaviest-check-1")->click(); QVERIFY(!selection->isHidden());
         QCOMPARE(window.findChild<QLabel*>("heaviest-selection-count")->text(), QStringLiteral("2 clips cochés")); QVERIFY(window.findChild<QCheckBox*>("heaviest-check-all")->isChecked());
-        QTest::qWait(30); QVERIFY(window.grab().save(previewPath("compressor-page-checked.png")));
+        auto* mode=window.findChild<Segmented*>("compress-purpose");QVERIFY(mode);
+        auto* action=window.findChild<QPushButton*>("compress-checked");QVERIFY(action && action->isEnabled());
+        mode->setCurrentIndex(1);QVERIFY(window.findChild<QPushButton*>("compress-limit")->isVisible());
+        QVERIFY(!window.findChild<QPushButton*>("compress-library")->isVisible());
+        mode->setCurrentIndex(0);QVERIFY(window.findChild<QPushButton*>("compress-library")->isVisible());
+        QTest::qWait(410); QVERIFY(window.grab().save(previewPath("compressor-page-checked.png")));
         window.findChild<QPushButton*>("heaviest-compress")->click(); dialog = window.findChild<CompressorDialog*>(); QVERIFY(dialog);
         QCOMPARE(dialog->findChild<QPushButton*>("compressor-start")->text(), QStringLiteral("Compresser 2 clips")); dialog->reject(); QTRY_VERIFY_WITH_TIMEOUT(!window.findChild<CompressorDialog*>(), 3000);
         // What a compression gave, clip by clip.
@@ -496,6 +922,18 @@ private slots:
         QVERIFY(QFile::copy(m_source, late)); batch.retry(1); QVERIFY(batch.running());
         QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 3, 10000); QTRY_VERIFY_WITH_TIMEOUT(!batch.running(), 3000); QCOMPARE(batch.jobs()[1].state, ShareJob::Ready); QCOMPARE(ready.last()[1].toString(), late);
         batch.remove(1); QCOMPARE(batch.jobs().size(), 2);
+    }
+    // The window of the compressor is as tall as what it shows, whatever it showed before: the list of the clips keeps its height.
+    void compressorDialogIsAsTallAsWhatItShows() {
+        DiscordBatch discord; CompressBatch batch(nullptr, [](const QString&, QString&) { return true; }); ThumbnailCache cache; CompressorDialog::Setup setup; setup.paths = {m_source}; setup.goal = CompressorDialog::Choose; setup.capturing = true;
+        CompressorDialog dialog(&discord, &batch, &cache, setup, ShareOptions{}, CompressSettings{}, nullptr); dialog.setAttribute(Qt::WA_DontShowOnScreen); dialog.show();
+        const auto spare = [&] { QCoreApplication::processEvents(); return dialog.height() - dialog.layout()->totalHeightForWidth(dialog.width()); };
+        auto* space = dialog.findChild<QPushButton*>("compressor-goal-space"); auto* share = dialog.findChild<QPushButton*>("compressor-goal-discord"); QVERIFY(space && share); QCOMPARE(spare(), 0);
+        auto* clips = dialog.findChild<QWidget*>("compress-clips"); QVERIFY(clips);
+        space->click(); QCOMPARE(spare(), 0); const int first = dialog.height(); QVERIFY(clips->isVisible()); const int well = clips->height(); QVERIFY2(well < 50, qPrintable(QString::number(well))); QVERIFY(dialog.grab().save(previewPath("compressor-space.png")));
+        share->click(); QCOMPARE(spare(), 0); QVERIFY(dialog.height() > first); QVERIFY(dialog.grab().save(previewPath("compressor-discord.png")));
+        space->click(); QCOMPARE(spare(), 0); QCOMPARE(dialog.height(), first); QCOMPARE(clips->height(), well); QVERIFY(dialog.grab().save(previewPath("compressor-space-again.png")));
+        dialog.reject();
     }
     void sizeEstimatesAnnounceWhatTheExporterWillDo() {
         ClipExportOptions options; options.maxBytes = 2000000; const auto whole = defaultEdit(m_info); const auto bytes = QFileInfo(m_source).size();
@@ -570,26 +1008,457 @@ private slots:
         const auto configPath = m_directory.filePath("isolated-app-config"); ConfigStore store(configPath); auto config = AppConfig::defaults(); config.libraryPath = m_directory.path(); QString error; QVERIFY2(store.save(config, error), qPrintable(error));
         MainWindow window(configPath); window.setAttribute(Qt::WA_DontShowOnScreen); window.show();
         auto* list = window.findChild<ClipListView*>("clip-library"); QVERIFY(list); QTRY_VERIFY_WITH_TIMEOUT(clipPaths(list).contains(m_source), 3000);
-        // Clips are grouped under a date heading, newest first.
-        QVERIFY(list->clips()->index(0, 0).data(ClipRole::Header).toBool()); QCOMPARE(list->clips()->index(0, 0).data(ClipRole::Name).toString(), QStringLiteral("Aujourd’hui"));
+        // Clips are grouped by day, newest first: the date has its own non-selectable row.
+        QVERIFY(list->clips()->index(0, 0).data(ClipRole::Header).toBool());
+        QVERIFY(!(list->clips()->index(0,0).flags() & Qt::ItemIsSelectable));
+        QCOMPARE(list->clips()->index(0, 0).data(ClipRole::Name).toString(), QStringLiteral("Aujourd’hui"));
         const auto index = list->clips()->index(list->rowOf(m_source), 0); list->scrollTo(index); list->viewport()->grab();
         auto* cache = window.findChild<ThumbnailCache*>(); QVERIFY(cache);
         const auto key = index.data(ClipRole::Key).toString();
         QTRY_VERIFY_WITH_TIMEOUT(cache->preview(key) && !cache->preview(key)->image.isNull(), 5000);
-        QCOMPARE(cache->preview(key)->info.size, m_info.size); QVERIFY(cache->preview(key)->image.width() <= 128); QCOMPARE(cache->meta(key)->tracks, 3);
-        list->selectPaths({m_source}); QVERIFY(!window.findChild<QWidget*>("library-selection-bar")->isHidden()); QVERIFY(window.grab().save(previewPath("library-clips.png"))); list->clearSelection();
+        QCOMPARE(cache->preview(key)->info.size, m_info.size); QVERIFY(cache->preview(key)->image.width() <= 320); QCOMPARE(cache->meta(key)->tracks, 3);
+        list->selectPaths({m_source}); QVERIFY(window.findChild<QWidget*>("library-selection-bar")->isHidden());QTRY_VERIFY(window.findChild<ReviewPane*>("clip-review")->isVisible()); QVERIFY(window.grab().save(previewPath("library-clips.png"))); list->clearSelection();
         emit list->openRequested(m_source);
         auto* timeline = window.findChild<ClipTimeline*>(); QVERIFY(timeline); QTRY_VERIFY_WITH_TIMEOUT(timeline->hasAnalysis(), 5000);
-        // The editor takes the width of the rail; the replay strip stays.
-        QVERIFY(window.findChild<QWidget*>("sidebar")->isHidden()); QVERIFY(window.findChild<QWidget*>("strip")->isVisible()); QVERIFY(window.findChild<QSlider*>("track-volume-0")->isVisible()); QVERIFY(window.findChild<QAbstractButton*>("track-mute-2")->isVisible());
+        // Keep navigation on wide displays, free the space in compact mode.
+        QCOMPARE(window.findChild<QWidget*>("sidebar")->isVisible(),window.width()>=1360); QVERIFY(window.findChild<QWidget*>("strip")->isVisible()); QVERIFY(window.findChild<QSlider*>("track-volume-0")->isVisible()); QVERIFY(window.findChild<QAbstractButton*>("track-mute-2")->isVisible());
         QVERIFY(window.grab().save(previewPath("editor-app.png")));
         auto* player = window.findChild<ClipPlayer*>(); QVERIFY(player); QVERIFY(!player->snapshot().image.isNull());
         // At the minimum window size nothing is pushed out of the window: the inspector keeps its full width.
-        window.resize(980, 650); QTest::qWait(100); auto* inspector = window.findChild<QWidget*>("inspector"); QVERIFY(inspector); QVERIFY(inspector->width() <= 248); QVERIFY(inspector->minimumSizeHint().width() <= inspector->width());
-        QVERIFY(window.findChild<ClipEditor*>()->width() <= 980); QVERIFY(window.grab().save(previewPath("editor-compact.png")));
+        window.resize(980, 650); QTest::qWait(100); auto* inspector = window.findChild<QWidget*>("inspector"); QVERIFY(inspector); QVERIFY(inspector->width() <= 310); QVERIFY(inspector->minimumSizeHint().width() <= inspector->width());
+        QVERIFY(window.findChild<QWidget*>("sidebar")->isHidden()); QVERIFY(window.findChild<ClipEditor*>()->width() <= 980); QVERIFY(window.grab().save(previewPath("editor-compact.png")));
         window.findChild<QPushButton*>("editor-back")->click();
         QVERIFY(player->snapshot().image.isNull()); QVERIFY(!window.findChild<QWidget*>("sidebar")->isHidden());
         QTest::qWait(100); QVERIFY(window.grab().save(previewPath("library-compact.png"))); window.close();
+    }
+    // The side bar is four pages, the games are filters of the page, the strip is two tiles with their
+    // switches, and the library shows as large thumbnails or as a list, with the same bar for what is selected.
+    void studioQuickExport() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const auto original=directory.filePath("match.mp4"); QVERIFY(QFile::copy(m_source,original));
+        const auto configPath=directory.filePath("config"); ConfigStore store(configPath);
+        auto config=AppConfig::defaults(); config.libraryPath=directory.path(); config.clipSavedSound=false;
+        config.clipSavedNotification=false; QString error; QVERIFY2(store.save(config,error),qPrintable(error));
+        MainWindow win(configPath); win.setAttribute(Qt::WA_DontShowOnScreen); win.show();
+        auto* lib=win.findChild<LibraryPage*>("library-page");
+        QTRY_COMPARE_WITH_TIMEOUT(clipPaths(lib->list()),QStringList{original},5000);
+        lib->select({original}); auto* review=lib->review();
+        QTRY_VERIFY_WITH_TIMEOUT(review->ready(),6000);
+        review->findChild<QDoubleSpinBox*>("quick-from")->setValue(0.5);
+        review->findChild<QDoubleSpinBox*>("quick-to")->setValue(1.75);
+        review->findChild<QPushButton*>("review-discord")->click();
+        auto* dialog=win.findChild<CompressorDialog*>(); QVERIFY(dialog);
+        auto* batch=win.findChild<DiscordBatch*>(); QVERIFY(batch);
+        auto* start=dialog->findChild<QPushButton*>("compressor-start"); QVERIFY(start && start->isEnabled());
+        QSignalSpy copy(batch,&DiscordBatch::shareReady), quality(batch,&DiscordBatch::highQualityReady);
+        start->click();
+        QTRY_COMPARE_WITH_TIMEOUT(copy.size(),1,15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!batch->running(),3000);
+        QCOMPARE(quality.size(),1);
+        const auto file=copy.first().first().toString();
+        for (const auto& rendered : {file,quality.first().first().toString()}) {
+            ClipReader reader(rendered,false); QVERIFY(qAbs(reader.info().durationMs-1250)<=80);
+        }
+        dialog->findChild<QPushButton*>("compressor-close")->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(file),5000);
+        QCOMPARE(digest(original),m_digest);
+    }
+    void studioFolderSwitch() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const auto dirA=directory.filePath("local"),dirB=directory.filePath("shared");
+        const auto configPath=directory.filePath("config"); ConfigStore store(configPath);
+        auto config=AppConfig::defaults(); config.libraryPath=dirA; config.screenshotSound=false;
+        config.clipSavedNotification=false; QString error; QVERIFY2(store.save(config,error),qPrintable(error));
+        for (const auto& root : {dirA,dirB}) {
+            QVERIFY(QDir().mkpath(root+"/Screenshots/Jeu"));
+            QImage shot(30,20,QImage::Format_RGB32); shot.fill(Qt::cyan);
+            QVERIFY(shot.save(root+"/Screenshots/Jeu/test.png"));
+            QVERIFY(QFile::copy(m_source,root+"/clip.mp4"));
+        }
+        MainWindow win(configPath); win.setAttribute(Qt::WA_DontShowOnScreen); win.show();
+        auto* images=win.findChild<ClipListView*>("screenshot-library");
+        auto* videos=win.findChild<ClipListView*>("clip-library");
+        auto* folder=win.findChild<QLineEdit*>("libraryPath");
+        auto* editor=win.findChild<ClipEditor*>();
+        auto* dates=win.findChild<QComboBox*>("image-date");
+        QVERIFY(images && videos && folder && dates);
+        QTRY_COMPARE_WITH_TIMEOUT(clipPaths(images),QStringList{dirA+"/Screenshots/Jeu/test.png"},5000);
+        win.setPage(MainWindow::Settings); folder->setText(dirB);
+        win.setPage(MainWindow::Screenshots); dates->setCurrentIndex(2);
+        emit editor->screenshotRequested(dirA+"/clip.mp4",500,{});
+        QTRY_COMPARE_WITH_TIMEOUT(clipPaths(images).size(),2,7000);
+        QCOMPARE(dates->currentIndex(),0); QCOMPARE(images->selectionModel()->selectedRows().size(),1);
+        for (const auto& path:clipPaths(images)) QVERIFY(path.startsWith(dirA+"/Screenshots/"));
+        win.resize(1600,1000);QTest::qWait(440);
+        auto* preview=win.findChild<ReviewPane*>("photo-review");QTRY_VERIFY(preview->isVisible());
+        auto* split=qobject_cast<QSplitter*>(preview->parentWidget());QVERIFY(split);
+        QCOMPARE(split->orientation(),Qt::Horizontal);
+        QVERIFY(preview->findChild<QPushButton*>("review-edit-image")->isVisible());
+        QVERIFY(win.grab().save(previewPath("studio-captures.png")));
+        win.resize(1100,710);QTRY_COMPARE(split->orientation(),Qt::Vertical);
+        win.setPage(MainWindow::Settings); win.findChild<QPushButton*>("settings-revert")->click();
+        QCOMPARE(QDir::fromNativeSeparators(folder->text()),dirA);
+        folder->setText(dirB);
+        auto* style=win.findChild<QComboBox*>("notification-style"); QVERIFY(style);
+        style->setCurrentIndex(1);
+        win.findChild<QPushButton*>("settings-save")->click(); win.setPage(MainWindow::Screenshots);
+        QTRY_COMPARE_WITH_TIMEOUT(clipPaths(images),QStringList{dirB+"/Screenshots/Jeu/test.png"},5000);
+        QTRY_COMPARE_WITH_TIMEOUT(clipPaths(videos),QStringList{dirB+"/clip.mp4"},5000);
+        emit editor->screenshotRequested(dirB+"/clip.mp4",600,{});
+        QTRY_COMPARE_WITH_TIMEOUT(clipPaths(images).size(),2,7000);
+        for (const auto& path:clipPaths(images)) QVERIFY(path.startsWith(dirB+"/Screenshots/"));
+        AppConfig check; QVERIFY(store.load(check,error)); QCOMPARE(check.libraryPath,dirB); QVERIFY(!check.studioNotification);
+    }
+    void studioInputAndRegion() {
+        auto cfg=AppConfig::defaults(); QString error;
+        QCOMPARE(cfg.regionHotkey,QStringLiteral("Print"));
+        QCOMPARE(QKeySequence::fromString(cfg.regionHotkey)[0].key(),Qt::Key_Print);
+        cfg.replayButtons=0x0300; cfg.regionHotkey="Ctrl+F7";
+        AppConfig check; QVERIFY(AppConfig::fromJson(cfg.toJson(),check,error));
+        QCOMPARE(check.replayButtons,0x0300); QCOMPARE(check.regionHotkey,QStringLiteral("Ctrl+F7"));
+        cfg.regionHotkey=cfg.screenshotHotkey; QVERIFY(!cfg.validationErrors().isEmpty());
+        cfg.regionHotkey.clear(); QVERIFY(cfg.validationErrors().isEmpty());
+        cfg.replayButtons=3; QVERIFY(!cfg.validationErrors().isEmpty());
+        auto legacy=AppConfig::defaults().toJson();
+        legacy.insert("screenshots",QJsonObject{{"hotkey","Print"}});
+        QVERIFY2(AppConfig::fromJson(legacy,check,error),qPrintable(error)); QVERIFY(check.regionHotkey.isEmpty());
+        PadLatch latch; QVERIFY(!latch.press(0x300,0x300)); QVERIFY(!latch.press(0,0x300));
+        QVERIFY(!latch.press(0x100,0x300)); QVERIFY(latch.press(0x300,0x300)); QVERIFY(!latch.press(0x300,0x300));
+        QVERIFY(!latch.press(0x200,0x300)); QVERIFY(!latch.press(0x300,0x300));
+        QVERIFY(!latch.press(-1,0x300)); QVERIFY(!latch.press(0x300,0x300)); QVERIFY(!latch.press(0,0x300)); QVERIFY(latch.press(0x4300,0x300));
+        QCOMPARE(Gamepad::sonyMask(0x30,0xffff),0x300);
+        QCOMPARE(Gamepad::sonyMask(0x03,4500),0x5009);
+        QCOMPARE(Gamepad::sonyMask(0x0c,18000),0xa002);
+        QCOMPARE(Gamepad::sonyMask(0x3300,0xffffffff),0xc0030);
+        QCOMPARE(Gamepad::describe(0x1300,true),QStringLiteral("L1 + R1 + Croix"));
+        QCOMPARE(Gamepad::describe(0x30000,true),QStringLiteral("L2 + R2"));
+        Gamepad pad(nullptr);
+        QSignalSpy learned(&pad,&Gamepad::learned);
+        auto feed=[&](int slot,int state) {
+            QVERIFY(QMetaObject::invokeMethod(&pad,"receive",Qt::DirectConnection,Q_ARG(int,slot),Q_ARG(int,state),Q_ARG(unsigned,0u)));
+        };
+        feed(0,0); feed(1,0); QCOMPARE(pad.connected(),2);
+        pad.learn(true);
+        feed(0,0x100); feed(1,0x200); feed(1,0); QCOMPARE(learned.size(),0);
+        feed(0,0x300); feed(0,0x200); feed(0,0);
+        QCOMPARE(learned.takeFirst().first().toInt(),0x300); QVERIFY(!pad.learning());
+        pad.learn(true); feed(0,0x100); feed(0,-1);
+        QCOMPARE(pad.connected(),1); QCOMPARE(learned.size(),0);
+        feed(1,0x1000); feed(1,0); QCOMPARE(learned.takeFirst().first().toInt(),0x1000);
+        feed(4,0); pad.learn(true);
+        feed(4,Gamepad::sonyMask(0x30,0xffff)); feed(4,0);
+        QCOMPARE(learned.takeFirst().first().toInt(),0x300); QVERIFY(pad.showingSony());
+        QCOMPARE(Gamepad::describe(0x30300),QStringLiteral("LB + RB + LT + RT"));
+        QCOMPARE(RegionCapture::nativeRect({120,80,-100,-50},{200,100},{300,150}),QRect(30,45,150,75));
+        QCOMPARE(RegionCapture::nativeRect({-5,-8,300,200},{200,100},{250,125}),QRect(0,0,250,125));
+        QVERIFY(RegionCapture::nativeRect({0,0,0,100},{200,100},{200,100}).isEmpty());
+        QImage frozen(240,160,QImage::Format_RGB32); frozen.fill(Qt::darkBlue); frozen.setPixelColor(40,20,Qt::cyan);
+        const auto make=[&] {
+            auto* dialog=new RegionCapture(frozen,qApp->primaryScreen()); dialog->setAttribute(Qt::WA_DontShowOnScreen);
+            dialog->resize(120,80); dialog->show(); return dialog;
+        };
+        auto* area=make(); QSignalSpy selected(area,&RegionCapture::selected);
+        QTest::mousePress(area,Qt::LeftButton,{},QPoint(100,50));
+        QTest::mouseRelease(area,Qt::LeftButton,{},QPoint(20,10));
+        QCOMPARE(selected.count(),1); QCOMPARE(selected.first().first().value<QImage>(),frozen.copy(40,20,160,80));
+        auto* cancel=make(); QSignalSpy rejected(cancel,&QDialog::rejected); QSignalSpy empty(cancel,&RegionCapture::selected);
+        QTest::keyClick(cancel,Qt::Key_Escape); QCOMPARE(rejected.count(),1); QCOMPARE(empty.count(),0);
+    }
+    void panorama05LongVariableRateTimeline() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const auto file=directory.filePath("variable.mp4");
+        QProcess encoder;
+        encoder.start(QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe"),
+            {"-nostdin","-v","error","-f","lavfi","-i","testsrc2=s=320x180:r=30:duration=300",
+             "-vf","select='if(mod(floor(t),2),1,not(mod(n,2)))'","-fps_mode","vfr","-threads","2",
+             "-c:v","mpeg4","-bf","2","-g","60","-q:v","12","-an",file});
+        QVERIFY(encoder.waitForFinished(30000));QVERIFY2(encoder.exitCode()==0,encoder.readAllStandardError().constData());
+        std::atomic_bool stop{false};
+        ClipReader reader(file,false);
+        for(int at:{0,1000,120000,121000,298000,299000}) {
+            const auto next=reader.adjacentFrame(at,1,stop);
+            QVERIFY(qAbs(next-at-(at/1000%2?33:67))<=1);
+            QVERIFY(qAbs(reader.adjacentFrame(next,-1,stop)-at)<=1);
+        }
+        int progress=0;
+        auto analysis=analyzeClip(file,stop,std::nullopt,[&](const ClipAnalysis& portion){
+            if(!portion.thumbnails.isEmpty()&&!portion.thumbnails.front().isNull())++progress;
+        });
+        QVERIFY(analysis.error.isEmpty());QVERIFY(progress>1);QCOMPARE(analysis.thumbnails.size(),36);
+        const auto detail=timelineImages(file,stop,288000,3000,16);
+        QCOMPARE(detail.size(),16);
+        for(const auto& frame:detail)QVERIFY(!frame.isNull());
+        stop=true;QVERIFY(timelineImages(file,stop,120000,3000,16).isEmpty());
+    }
+    void panorama05ShortcutsRoutingAndDrafts() {
+        QTemporaryDir directory;QString error;
+        auto settings=AppConfig::defaults();settings.libraryPath=directory.filePath("clips");
+        settings.screenshotButtons=0x100;settings.replayButtons=0x300;
+        QVERIFY(settings.validationErrors().join(" ").contains("chevauchent"));settings.replayButtons=0xc0;
+        ThemeColors imported;
+        QVERIFY(readThemeCode("CLIPS1-2-080F1E-FFAF90-EFF6FF-FFD581-0B172A",imported));
+        QCOMPARE(imported.accentEnd,QColor("#ffd581"));QCOMPARE(imported.windowEnd,QColor("#0b172a"));
+        settings.motion=3;settings.stopSoundId="Brume";settings.savedThemes={themeCode(themePresets().at(2).colors)};
+        QVERIFY(ConfigStore(directory.path()).save(settings,error));
+        AppConfig loaded;QVERIFY(ConfigStore(directory.path()).load(loaded,error));
+        QCOMPARE(loaded.screenshotButtons,0x100);QCOMPARE(loaded.replayButtons,0xc0);
+        QCOMPARE(loaded.motion,3);QCOMPARE(loaded.savedThemes,settings.savedThemes);QCOMPARE(loaded.stopSoundId,QString("Brume"));
+        {
+            SettingsPage page(loaded,ConfigStore(directory.path()).filePath());page.load();page.setSaved(loaded);
+            page.setAttribute(Qt::WA_DontShowOnScreen);page.resize(1430,800);page.show();page.showTab(1);QCoreApplication::processEvents();
+            auto* combo=page.findChild<QComboBox*>("destination-0");QVERIFY(combo&&combo->count()>=2);
+            combo->setCurrentIndex(1);emit combo->activated(1);QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+            QCOMPARE(loaded.activeProfile()->sources[0].trackId,loaded.activeProfile()->tracks[1].id);
+            for (const auto* name : {"route-0","route-1"}) {
+                auto* route = page.findChild<QPushButton*>(name);
+                QVERIFY(route);
+                QTRY_VERIFY_WITH_TIMEOUT(route->isVisible(),1500);
+            }
+            QVERIFY(page.grab().save(previewPath("studio-routing.png")));
+            auto* graph=page.findChild<QWidget*>("routing");
+            QVERIFY(graph);
+            QTest::mousePress(graph,Qt::LeftButton,Qt::NoModifier,QPoint(graph->width()-9,180));
+            QTest::mouseRelease(graph,Qt::LeftButton,Qt::NoModifier,QPoint(graph->width()-9,64));
+            QCOMPARE(loaded.activeProfile()->sources[0].trackId,loaded.activeProfile()->tracks[0].id);
+            QCOMPARE(loaded.activeProfile()->sources[1].trackId,loaded.activeProfile()->tracks[1].id);
+            page.showTab(3);QCoreApplication::processEvents();auto* model=page.findChild<QComboBox*>("pad-model");QVERIFY(model);
+            for(int i=1;i<5;++i){model->setCurrentIndex(i);QVERIFY(page.grab().save(previewPath(QString("studio-pad-%1.png").arg(i))));}
+            page.showTab(2);QCoreApplication::processEvents();page.findChild<QPushButton*>("saved-theme-1")->click();QCOMPARE(loaded.savedThemes.size(),4);
+            QVERIFY(!loaded.savedThemes[1].isEmpty());QVERIFY(page.grab().save(previewPath("studio-appearance.png")));
+        }
+        const auto drafts=directory.filePath("drafts.json");
+        {
+            ClipEditor editor;editor.setAttribute(Qt::WA_DontShowOnScreen);editor.resize(1500,880);editor.show();editor.setDraftsFile(drafts);editor.openClip(m_source);
+            QTRY_VERIFY_WITH_TIMEOUT(editor.ready(),6000);
+            editor.findChild<QDoubleSpinBox*>("trim-start")->setValue(.5);editor.findChild<QDoubleSpinBox*>("trim-end")->setValue(1.75);
+            editor.findChild<QPushButton*>("invert-trim")->click();QCOMPARE(editor.currentEdit().cuts.size(),1);
+            editor.findChild<Segmented*>("editor-tabs")->setCurrentIndex(4);
+            editor.findChild<QLineEdit*>("bookmark-label")->setText("Moment fort");editor.findChild<QPushButton*>("bookmark-add")->click();
+            QCOMPARE(editor.markLabels().values().value(0),QString("Moment fort"));
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(drafts),3000);QVERIFY(editor.grab().save(previewPath("studio-bookmarks.png")));editor.release();
+        }
+        ClipEditor restored;restored.setDraftsFile(drafts);QVERIFY(restored.hasDraft(m_source));
+        restored.openClip(m_source);QTRY_VERIFY_WITH_TIMEOUT(restored.ready(),6000);
+        QCOMPARE(restored.currentEdit().cuts.size(),1);QCOMPARE(restored.currentEdit().cuts[0].fromMs,500);
+        QCOMPARE(restored.currentEdit().cuts[0].toMs,1750);
+        QCOMPARE(digest(m_source),m_digest);
+    }
+    void studioReviewAcrossBothViews() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const auto root=directory.path(); const auto configPath=directory.filePath("config"); ConfigStore store(configPath);
+        auto config=AppConfig::defaults(); config.libraryPath=root; QString error; QVERIFY2(store.save(config,error),qPrintable(error));
+        QStringList paths;
+        const QStringList names={"Clutch 1v3","Arrêt décisif","Défuse au buzzer","Dépassement final","Ace en défense","But en ciseau","Remontée finale"};
+        const QStringList games={"Nova Strike","Turbo Ball","Nova Strike","Skyline Rally","Nova Strike","Turbo Ball","Turbo Ball"};
+        // Optional media for reviewing the same seven clips as the design study.
+        const bool demo=qEnvironmentVariableIntValue("CLIPSAPP_STUDIO_DEMO")==1;
+        const QTime times[]={{21,42},{20,15},{19,3},{17,48},{23,10},{22,31},{21,5}};
+        for(int i=0;i<names.size();++i){
+            QVERIFY(QDir(root).mkpath(games[i]));
+            const auto path=root+"/"+games[i]+"/"+names[i]+".mp4"; paths.append(path);
+            const auto source=demo ? QCoreApplication::applicationDirPath()+"/fixtures/"+QString::number(i)+".mp4" : m_source;
+            QVERIFY(QFile::copy(source,path)); QFile file(path); QVERIFY(file.open(QIODevice::ReadWrite));
+            QVERIFY(file.setFileTime(QDateTime(QDate::currentDate().addDays(i<4?0:-1),times[i]),QFileDevice::FileModificationTime));
+        }
+        MainWindow win(configPath); win.setAttribute(Qt::WA_DontShowOnScreen); win.resize(1600,1000); win.show();
+        auto* lib=win.findChild<LibraryPage*>("library-page"); auto* list=lib->list(); auto* review=lib->review();
+        QTRY_COMPARE_WITH_TIMEOUT(clipPaths(list).size(),7,5000);
+        auto* period=win.findChild<QComboBox*>("clip-date"); QVERIFY(period);
+        period->setCurrentIndex(2); QCOMPARE(clipPaths(list).size(),3); period->setCurrentIndex(0);
+        if (demo && qEnvironmentVariableIntValue("CLIPSAPP_STUDIO_INSPECT")>0) {
+            win.hide(); win.setAttribute(Qt::WA_DontShowOnScreen,false); win.setWindowTitle("Clipsapp Studio · Démonstration");
+            win.resize(1360,840); win.show(); lib->select({paths[4]});
+            QElapsedTimer elapsed; elapsed.start();
+            while(win.isVisible() && elapsed.elapsed()<120000) QTest::qWait(50);
+            return;
+        }
+        const auto original=digest(paths[4]);
+        if(demo) review->marks=[&](const QString& path){return path==paths[4] ? QList<qint64>{18000} : QList<qint64>{};};
+        list->selectPaths({paths[4]}); QTRY_VERIFY_WITH_TIMEOUT(review->ready(),6000);
+        auto* from=review->findChild<QDoubleSpinBox*>("quick-from");
+        auto* to=review->findChild<QDoubleSpinBox*>("quick-to");
+        from->setValue(0.5); to->setValue(1.75); QVERIFY(review->trimmed());
+        QCOMPARE(review->edit().startMs,500); QCOMPARE(review->edit().endMs,1750);
+        const auto span=ReviewPane::around(30000,18000,12000); QCOMPARE(span.fromMs,12000); QCOMPARE(span.toMs,24000);
+        QCOMPARE(ReviewPane::around(30000,1000,12000).fromMs,0);
+        QCOMPARE(ReviewPane::around(30000,29999,12000).toMs,30000);
+        QCOMPARE(ReviewPane::around(1500,1200,12000).toMs,1500);
+        QVERIFY(!review->findChild<QPushButton*>("pin-clip"));QVERIFY(review->findChild<QPushButton*>("review-trash"));
+        const int start=demo?12000:500, end=demo?24000:1750;
+        if(demo){
+            review->findChild<QPushButton*>("quick-reset")->click();
+            review->findChild<QPushButton*>("quick-trim")->click();
+            QCOMPARE(review->edit().startMs,start); QCOMPARE(review->edit().endMs,end);
+            review->follow(18000);
+        }
+        QTest::qWait(demo?1400:350); QTest::qWait(100);
+        auto* picture=review->findChild<QWidget*>("review-picture");auto* controls=review->findChild<QWidget*>("review-tools");
+        QVERIFY(picture&&controls);QVERIFY(!picture->geometry().intersects(controls->geometry()));
+        auto* file=win.findChild<QPushButton*>("file-selection-clips");
+        QVERIFY(file && file->isVisible());QVERIFY(lib->findChild<QWidget*>("storage-usage")->isVisible());
+        QCOMPARE(file->parentWidget(),lib->findChild<QWidget*>("library-sidebar"));
+        QVERIFY(!win.findChild<QScrollArea*>("library-filters")->isAncestorOf(file));
+        QVERIFY(review->findChild<QPushButton*>("review-bookmarks")->isVisible());
+        const auto grid=win.grab();
+        QVERIFY(grid.save(previewPath("studio-grid.png")));
+        if (demo) {
+            auto* area=new RegionCapture(grid.toImage(),qApp->primaryScreen());
+            area->setAttribute(Qt::WA_DontShowOnScreen);
+            area->resize(win.size()); area->show();
+            QTest::mousePress(area,Qt::LeftButton,{},QPoint(980,275));
+            QMouseEvent moved(QEvent::MouseMove,QPointF(1430,552),QPointF(1430,552),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QCoreApplication::sendEvent(area,&moved);
+            QVERIFY(area->grab().save(previewPath("studio-zone.png")));
+            area->reject();
+        }
+        lib->setGridView(false); QCOMPARE(lib->selectedPaths(),QStringList{paths[4]});
+        QTest::qWait(150); QVERIFY(win.grab().save(previewPath("studio-list.png")));
+        win.resize(980,650); QTest::qWait(150); QCOMPARE(win.width(),980);
+        QVERIFY(win.grab().save(previewPath("studio-compact.png")));
+        lib->select({paths[0]}); QTRY_VERIFY_WITH_TIMEOUT(review->path()==paths[0] && review->ready(),6000);
+        QVERIFY(!review->findChild<QPushButton*>("compare-still"));
+        win.resize(1440,900);lib->select({paths[0],paths[4]});QTRY_VERIFY(!review->isVisible());
+        QVERIFY(win.findChild<QWidget*>("library-selection-bar")->isVisible());
+        lib->select({paths[4]}); QTRY_VERIFY_WITH_TIMEOUT(review->path()==paths[4] && review->ready(),6000);
+        QCOMPARE(review->edit().startMs,start); QCOMPARE(review->edit().endMs,end);
+        review->findChild<QPushButton*>("review-discord")->click();
+        QTRY_VERIFY(win.findChild<CompressorDialog*>()); win.findChild<CompressorDialog*>()->reject();
+        QTRY_VERIFY(!win.findChild<CompressorDialog*>());
+        review->findChild<QPushButton*>("review-edit")->click();
+        auto* editor=win.findChild<ClipEditor*>(); QTRY_VERIFY_WITH_TIMEOUT(editor->ready(),5000);
+        QCOMPARE(editor->currentEdit().startMs,start); QCOMPARE(editor->currentEdit().endMs,end);
+        QVERIFY(!review->ready()); win.setPage(MainWindow::Library); lib->select({paths[1],paths[2]}); QTest::qWait(220);
+        QVERIFY(!review->isVisible()); QVERIFY(win.findChild<QWidget*>("library-selection-bar")->isVisible());
+        QCOMPARE(digest(paths[4]),original);
+        if(demo){
+            win.resize(1600,1000);win.showChangelog();QTest::qWait(550);
+            QVERIFY(win.grab().save(previewPath("studio-journal.png")));
+            win.setPage(MainWindow::Compressor);
+            for(int i:{0,2,3}){
+                if(auto* check=win.findChild<QCheckBox*>(QStringLiteral("heaviest-check-%1").arg(i)))check->click();
+            }
+            QTest::qWait(550);QVERIFY(win.grab().save(previewPath("studio-compression.png")));
+            win.setPage(MainWindow::Settings);
+            for(int tab:{0,1,2,3,4,5}){
+                win.findChild<QPushButton*>(QStringLiteral("settings-tab-%1").arg(tab))->click();
+                QTest::qWait(500);
+                QVERIFY(win.grab().save(previewPath(QStringLiteral("studio-settings-%1.png").arg(tab))));
+            }
+        }
+    }
+    void showsTheLibraryAsThumbnailsOrAsAList() {
+        const auto configPath = m_directory.filePath("lab-shell-config"); ConfigStore store(configPath); auto config = AppConfig::defaults(); config.libraryPath = m_directory.path(); QString error; QVERIFY2(store.save(config, error), qPrintable(error));
+        MainWindow window(configPath); window.setAttribute(Qt::WA_DontShowOnScreen); window.show();
+        auto* list = window.findChild<ClipListView*>("clip-library"); QVERIFY(list); QTRY_VERIFY_WITH_TIMEOUT(clipPaths(list).contains(m_source), 3000);
+        QCOMPARE(window.findChild<QWidget*>("sidebar")->width(), 90); QVERIFY(window.findChild<QWidget*>("replay-switch")->isVisible()); QVERIFY(window.findChild<QWidget*>("record-switch")->isVisible());
+        QVERIFY(!window.findChild<QWidget*>("record-toggle")); QVERIFY(!window.findChild<QPushButton*>("replay-primary")->isEnabled());
+        auto* view = window.findChild<Segmented*>("library-view"); QVERIFY(view && view->isVisible()); QCOMPARE(view->currentIndex(), 0); QVERIFY(list->isWrapping());
+        QVERIFY(!window.findChild<QWidget*>("library-panel")); QVERIFY(window.findChild<QWidget*>("library-filters")->isVisible());
+        const auto index = list->clips()->index(list->rowOf(m_source), 0); list->scrollTo(index); list->viewport()->grab();
+        auto* cache = window.findChild<ThumbnailCache*>(); QVERIFY(cache); const auto key = index.data(ClipRole::Key).toString();
+        // The previews are read larger than those of the list of Clipsapp: a card shows them at its width.
+        QTRY_VERIFY_WITH_TIMEOUT(cache->preview(key) && !cache->preview(key)->image.isNull(), 5000); QVERIFY(cache->preview(key)->image.width() > 128);
+        // Full-width, non-selectable group headings start a fresh row.
+        {const auto* clips=list->clips();
+         QVERIFY(clips->index(0,0).data(ClipRole::Header).toBool());
+         QVERIFY(!clips->flags(clips->index(0,0)).testFlag(Qt::ItemIsSelectable));
+         QVERIFY(list->visualRect(clips->index(1,0)).top()>list->visualRect(clips->index(0,0)).bottom());}
+        list->selectPaths({m_source}); QVERIFY(window.findChild<QWidget*>("library-selection-bar")->isHidden());QTRY_VERIFY(window.findChild<ReviewPane*>("clip-review")->isVisible()); QTest::qWait(50); QVERIFY(window.grab().save(previewPath("lab-library-grid.png")));
+        // The list takes the whole width of the page: what is selected has the same floating bar as the large thumbnails, from one clip on.
+        view->setCurrentIndex(1); QVERIFY(!list->isWrapping()); auto* selectionBar = window.findChild<QWidget*>("library-selection-bar"); QVERIFY(selectionBar->isHidden());QTRY_VERIFY(window.findChild<ReviewPane*>("clip-review")->isVisible());
+        QCOMPARE(clipPaths(list).contains(m_source), true); QCOMPARE(list->selectedPaths(), QStringList{m_source}); QCOMPARE(window.findChild<QLabel*>("library-selection-count")->text(), QStringLiteral("1 clip sélectionné"));
+        { auto* page = selectionBar->parentWidget(); QCOMPARE(selectionBar->width(), page->width() - 40 - page->findChild<QWidget*>("library-sidebar")->width()); QVERIFY(list->width() >= 330); QVERIFY(page->findChild<ReviewPane*>()); }
+        list->clearSelection(); QVERIFY(selectionBar->isHidden()); list->selectPaths({m_source}); QVERIFY(selectionBar->isHidden());QTRY_VERIFY(window.findChild<ReviewPane*>("clip-review")->isVisible());
+        QTest::qWait(50); QVERIFY(window.grab().save(previewPath("lab-library-list.png")));
+        // The bar compresses the clip: the window that opens asks what for, and nothing is chosen for the user.
+        { auto* compress = window.findChild<QPushButton*>("review-compress"); QVERIFY(compress && compress->isVisible()); QCOMPARE(compress->text(), QStringLiteral("Compresser")); compress->click();
+          auto* dialog = window.findChild<CompressorDialog*>(); QVERIFY(dialog); QVERIFY(!dialog->findChild<QPushButton*>("compressor-goal-space")->isChecked()); QVERIFY(!dialog->findChild<QPushButton*>("compressor-goal-discord")->isChecked());
+          QVERIFY(!dialog->findChild<QPushButton*>("compressor-start")->isEnabled()); dialog->reject(); QTRY_VERIFY_WITH_TIMEOUT(!window.findChild<CompressorDialog*>(), 3000); }
+        window.resize(980, 650); QTest::qWait(100); QVERIFY(window.grab().save(previewPath("lab-library-list-compact.png")));
+        view->setCurrentIndex(0); QTest::qWait(100); QVERIFY(window.grab().save(previewPath("lab-library-grid-compact.png"))); view->setCurrentIndex(1);
+        // The way the library is shown is kept for the next launch.
+        AppConfig kept = AppConfig::defaults(); QString loadError; ConfigStore(configPath).load(kept, loadError); QCOMPARE(kept.clipsView, QStringLiteral("list")); QCOMPARE(kept.screenshotsView, QStringLiteral("grid"));
+        // The other pages in the same clothes: the compressor, and the settings of the capture with their list and their summary.
+        window.resize(1220, 820); window.setPage(MainWindow::Compressor); QTest::qWait(250); QVERIFY(window.grab().save(previewPath("lab-compressor.png")));
+        window.setPage(MainWindow::Settings); QTest::qWait(80); QVERIFY(window.findChild<QWidget*>("settings-summary")->isVisible()); QVERIFY(!window.findChild<QLabel*>("summary-buffer")->text().isEmpty());
+        QVERIFY(window.grab().save(previewPath("lab-settings-capture.png")));
+        // The section being read is lit in the list: the one clicked, then the one the page is scrolled to.
+        { const auto entry = [&](int index) { return window.findChild<QPushButton*>(QStringLiteral("settings-anchor-%1").arg(index)); }; auto* bar = window.findChild<QScrollArea*>("settings-capture-scroll")->verticalScrollBar();
+          QVERIFY(entry(0)->isChecked());entry(2)->click();
+          QTRY_VERIFY_WITH_TIMEOUT(bar->value()>0,2000);QTest::qWait(250);QVERIFY(entry(2)->isChecked());
+          bar->setValue(0);QVERIFY(entry(0)->isChecked());
+          window.findChild<QPushButton*>("settings-tab-3")->click();QVERIFY(window.findChild<QWidget*>("pad-diagram")->isVisible());
+          QTest::qWait(420);QVERIFY(window.grab().save(previewPath("lab-settings-shortcuts.png")));window.findChild<QPushButton*>("settings-tab-0")->click();
+          // The source, image and replay share a row in wide mode. The redundant summary disappears on compact screens.
+          auto* summary = window.findChild<QWidget*>("settings-summary"); auto* target = window.findChild<QWidget*>("video-target");
+          window.resize(980, 650); QTest::qWait(120); QVERIFY(!summary->isVisible()); QVERIFY(window.grab().save(previewPath("lab-settings-capture-compact.png")));
+          window.resize(1920, 1040); QTest::qWait(150); QVERIFY(summary->isVisible()); QVERIFY(summary->mapTo(&window, QPoint()).x() + summary->width() < window.width() - 100);
+          auto* image=window.findChild<QWidget*>("resolution-1080");
+          auto* duration=window.findChild<QWidget*>("replay-duration");
+          QVERIFY(target->mapTo(&window, QPoint()).x()+target->width()<image->mapTo(&window,QPoint()).x());
+          QVERIFY(image->mapTo(&window,QPoint()).x()<duration->mapTo(&window,QPoint()).x());
+          QVERIFY(!entry(0)->isVisible()); QVERIFY(window.grab().save(previewPath("lab-settings-capture-wide.png")));
+          window.findChild<QPushButton*>("settings-tab-2")->click(); QTest::qWait(440); QVERIFY(window.grab().save(previewPath("lab-settings-general-wide.png")));
+          window.findChild<QPushButton*>("settings-tab-1")->click(); QTest::qWait(440); QVERIFY(window.grab().save(previewPath("lab-settings-audio-wide.png")));
+          window.findChild<QPushButton*>("settings-tab-0")->click(); window.resize(1220, 820); QTest::qWait(120); }
+        window.findChild<QPushButton*>("settings-tab-1")->click(); QVERIFY(!window.findChild<QPushButton*>("settings-anchor-0")->isVisible()); QTest::qWait(80); QVERIFY(window.grab().save(previewPath("lab-settings-audio.png")));
+        window.findChild<QPushButton*>("settings-tab-2")->click(); QTest::qWait(80); QVERIFY(window.grab().save(previewPath("lab-settings-general.png")));
+        // The editor, in the window: its side folds, the volumes are a mixer in it, and what exports stays at its foot.
+        window.setPage(MainWindow::Library); emit list->openRequested(m_source);
+        auto* timeline = window.findChild<ClipTimeline*>(); QVERIFY(timeline); QTRY_VERIFY_WITH_TIMEOUT(timeline->hasAnalysis(), 5000);
+        QVERIFY(window.findChild<QSlider*>("track-volume-0")->isVisible()); QVERIFY(window.findChild<QPushButton*>("export-clip")->isVisible());
+        // The timeline is as wide as the window, the volume of a track with its name; the picture and the side stand above it.
+        { auto* editor = window.findChild<ClipEditor*>(); auto* canvas = editor->findChild<VideoCanvas*>(); auto* side = editor->findChild<QWidget*>("editorSide"); QVERIFY(side && side->isVisible());
+          QVERIFY(timeline->width() > editor->width() - 40); QVERIFY(canvas->mapTo(editor, QPoint()).y() + canvas->height() <= timeline->mapTo(editor, QPoint()).y()); QVERIFY(side->mapTo(editor, QPoint()).y() + side->height() <= timeline->mapTo(editor, QPoint()).y());
+          QVERIFY(window.findChild<QSlider*>("track-volume-0")->parentWidget()->parentWidget()->parentWidget() == timeline);
+          // What exports is in the bar of the title, whatever the side shows.
+          auto* bar = window.findChild<QPushButton*>("editor-back")->parentWidget(); for (const char* name : {"export-format", "export-weight", "export-clip"}) QCOMPARE(window.findChild<QWidget*>(name)->parentWidget(), bar); }
+        // The side shows one page at a time.
+        { auto* tabs = window.findChild<Segmented*>("editor-tabs"); QVERIFY(tabs && tabs->isVisible()); auto* start = window.findChild<QWidget*>("trim-start"); auto* shape = window.findChild<QWidget*>("crop-ratio-0");
+          QVERIFY(start->isVisible()); QVERIFY(!shape->isVisible()); tabs->setCurrentIndex(1); QVERIFY(shape->isVisible()); QVERIFY(!start->isVisible());
+          QTest::qWait(60); QVERIFY(window.grab().save(previewPath("lab-editor-app-crop.png")));
+          tabs->setCurrentIndex(2); QVERIFY(window.findChild<QWidget*>("export-audio-summary")->isVisible()); QVERIFY(!shape->isVisible()); QTest::qWait(60); QVERIFY(window.grab().save(previewPath("lab-editor-app-sound.png")));
+          tabs->setCurrentIndex(3); QTest::qWait(60); QVERIFY(window.grab().save(previewPath("lab-editor-app-facts.png"))); tabs->setCurrentIndex(0); QVERIFY(start->isVisible()); }
+        // The whole clip is drawn on its line while the timeline shows a part of it only.
+        { auto* overview = window.findChild<QWidget*>("timeline-overview"); QVERIFY(overview && !overview->isVisible()); timeline->setZoom(4); QVERIFY(overview->isVisible());
+          QCOMPARE(overview->mapTo(timeline->parentWidget(), QPoint()).x(), timeline->mapTo(timeline->parentWidget(), QPoint()).x() + timeline->headerWidth() + 12);
+          QTest::qWait(60); QVERIFY(window.grab().save(previewPath("lab-editor-app-zoomed.png"))); timeline->setZoom(1); QVERIFY(!overview->isVisible()); }
+        QTest::qWait(80); QVERIFY(window.grab().save(previewPath("lab-editor-app.png")));
+        // What undoes a change ends the row of tools, under the picture; the tools stand in its middle.
+        { auto* undo = window.findChild<QPushButton*>("editor-undo"); auto* cutTool = window.findChild<QPushButton*>("cut-here"); auto* row = undo->parentWidget()->parentWidget(); QVERIFY(undo->isVisible());
+          QCOMPARE(cutTool->parentWidget()->parentWidget(), row); QVERIFY(undo->mapTo(row, QPoint()).x() > cutTool->mapTo(row, QPoint()).x());
+          const auto middle = [&] { return cutTool->parentWidget()->mapTo(row, QPoint()).x() + cutTool->parentWidget()->width() / 2; }; QTRY_VERIFY2_WITH_TIMEOUT(std::abs(middle() - row->width() / 2) <= 6, qPrintable(QString::number(middle())), 2000); }
+        // The grip gives the timeline less height, then all of it back.
+        { auto* grip = window.findChild<QWidget*>("editor-grip"); QVERIFY(grip && grip->isVisible()); const int tall = timeline->height(); QVERIFY(tall >= timeline->preferredHeight());
+          QTest::mousePress(grip, Qt::LeftButton, Qt::NoModifier, {20, 5}); QTest::mouseMove(grip, {20, 65}); QTest::mouseRelease(grip, Qt::LeftButton, Qt::NoModifier, {20, 65});
+          QTRY_VERIFY(timeline->height() < tall); QTest::mouseDClick(grip, Qt::LeftButton, Qt::NoModifier, {20, 5}); QTRY_COMPARE(timeline->height(), tall); }
+        // Held on a track and moved up or down, the pointer sets its volume; a click there still moves the reading.
+        { auto* level = window.findChild<QSlider*>("track-volume-1"); auto* mute = timeline->findChild<QWidget*>("track-mute-1"); QVERIFY(level && mute); QCOMPARE(level->value(), 100);
+          const int x = timeline->headerWidth() + 220, y = mute->mapTo(timeline, mute->rect().center()).y(); QSignalSpy sought(timeline, &ClipTimeline::seekRequested);
+          QTest::mousePress(timeline, Qt::LeftButton, Qt::NoModifier, {x, y}); QVERIFY(sought.isEmpty()); QTest::mouseMove(timeline, {x, y - 30}); QCOMPARE(level->value(), 130);
+          QTest::qWait(60); QVERIFY(window.grab().save(previewPath("lab-editor-level.png")));
+          QTest::mouseMove(timeline, {x + 40, y + 50}); QCOMPARE(level->value(), 50); QTest::mouseMove(timeline, {x, y + 2}); QCOMPARE(level->value(), 100); QTest::mouseMove(timeline, {x, y + 50});
+          QTest::mouseRelease(timeline, Qt::LeftButton, Qt::NoModifier, {x, y + 50}); QVERIFY(sought.isEmpty()); QCOMPARE(qRound(window.findChild<ClipEditor*>()->currentEdit().tracks[1].volume * 100), 50); QCOMPARE(window.findChild<QSlider*>("track-volume-0")->value(), 100);
+          QTest::mouseClick(timeline, Qt::LeftButton, Qt::NoModifier, {x, y}); QCOMPARE(sought.size(), 1); QCOMPARE(level->value(), 50);
+          // Moved along the clip first, the pointer moves the reading and leaves the volume alone.
+          QTest::mousePress(timeline, Qt::LeftButton, Qt::NoModifier, {x, y}); QTest::mouseMove(timeline, {x + 30, y + 1}); QTest::mouseMove(timeline, {x + 30, y - 25}); QTest::mouseRelease(timeline, Qt::LeftButton, Qt::NoModifier, {x + 30, y - 25});
+          QVERIFY(sought.size() > 1); QCOMPARE(level->value(), 50); }
+        // A tip as it is shown: its name and its key, then each value on its line.
+        for (const auto& [name, text] : {std::pair<const char*, QString>{"lab-tooltip.png", window.findChild<Segmented*>("export-weight")->toolTip()}, {"lab-tooltip-key.png", QStringLiteral("Annuler la dernière modification (Ctrl + Z)")},
+                {"lab-tooltip-text.png", QStringLiteral("Démarrez le replay pour pouvoir sauvegarder ses dernières secondes")}, {"lab-tooltip-tool.png", window.findChild<QPushButton*>("cut-here")->toolTip()}}) {
+            QVERIFY(!text.isEmpty()); QVERIFY(shownTip(text).startsWith(QStringLiteral("<qt>"))); QVERIFY(!shownTip(text).contains(QLatin1Char('{')));
+            QLabel sample(shownTip(text)); sample.setAttribute(Qt::WA_DontShowOnScreen); sample.setWordWrap(true); sample.setStyleSheet(themed(QStringLiteral("background: {raised}; color: {text}; border: 1px solid {lineStrong}; padding: 8px 11px; font-size: 12px;")));
+            sample.adjustSize(); sample.show(); QVERIFY(sample.grab().save(previewPath(QString::fromLatin1(name))));
+        }
+        window.resize(980, 650); QTest::qWait(120); QVERIFY(window.findChild<QPushButton*>("export-clip")->isVisible()); QVERIFY(window.grab().save(previewPath("lab-editor-app-compact.png")));
+        window.findChild<QPushButton*>("editor-back")->click();
+        // The same pages in a theme with its gradients: every color of the new design comes from the theme.
+        const auto usual = qScopeGuard([] { applyColors(ThemeColors{}); });
+        applyColors(themePresets().at(1).colors); window.resize(1220, 820); view->setCurrentIndex(0); QTest::qWait(200); QVERIFY(window.grab().save(previewPath("lab-library-grid-violet.png")));
+        emit list->openRequested(m_source); QTRY_VERIFY_WITH_TIMEOUT(timeline->hasAnalysis(), 5000); QTest::qWait(200); QVERIFY(window.grab().save(previewPath("lab-editor-violet.png")));
+        window.findChild<QPushButton*>("editor-back")->click(); window.setPage(MainWindow::Settings); window.findChild<QPushButton*>("settings-tab-0")->click(); QTest::qWait(150); QVERIFY(window.grab().save(previewPath("lab-settings-violet.png")));
+        applyColors(themePresets().at(2).colors); window.setPage(MainWindow::Library); view->setCurrentIndex(1); list->selectPaths({m_source}); QTest::qWait(200); QVERIFY(window.grab().save(previewPath("lab-library-list-amber.png")));
+        window.close();
     }
     void libraryClassifiesSelectionsReusesCategoriesAndDeletesOnlyVisibleSelectedClips() {
         QTemporaryDir directory; const auto library = directory.filePath("clips"); QVERIFY(QDir().mkpath(library));
@@ -612,25 +1481,46 @@ private slots:
         }); };
         list->selectPaths({paths[0], paths[1]}); auto* classify = window.findChild<QPushButton*>("classify-clip"); QVERIFY(classify->isEnabled()); classify->click();
         auto* popup = window.findChild<LibraryPage*>("library-page")->findChild<ClassifyPopup*>(); QVERIFY(popup); QVERIFY(!popup->isHidden()); auto* game = popup->findChild<QLineEdit*>("classify-game"); auto* suggestions = popup->findChild<QListWidget*>(); QVERIFY(game); QVERIFY(suggestions);
+        QCOMPARE(popup->findChild<QLabel*>("classify-note")->text(), QStringLiteral("Les fichiers vont dans le dossier du jeu."));
         game->setText("FIFA 27"); QCOMPARE(suggestions->item(0)->text(), QStringLiteral("Créer « FIFA 27 »")); QTest::keyClick(game, Qt::Key_Return); QVERIFY(popup->isHidden());
+        // The files go into the folder of the game, made for them.
+        const auto filed = [&](int index) { return QDir(library).filePath("FIFA 27/" + names[index] + ".mp4"); };
+        // The destination may be visible while the worker still removes the old entry.
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(filed(0)) && QFile::exists(filed(1)) &&
+                                 !QFile::exists(paths[0]) && !QFile::exists(paths[1]), 5000);
+        QCOMPARE(digest(filed(0)),m_digest); QCOMPARE(digest(filed(1)),m_digest); QVERIFY(QFile::exists(paths[2]));
+        const auto toastText = [&window] { const auto* text = window.findChild<QLabel*>("toast-text"); return text ? text->text() : QString(); };
+        QTRY_COMPARE_WITH_TIMEOUT(toastText(), QStringLiteral("Les fichiers sont dans le dossier « FIFA 27 »."), 3000);
+        paths[0] = filed(0); paths[1] = filed(1);
         QTRY_COMPARE_WITH_TIMEOUT(gameOf(paths[0]), QString("FIFA 27"), 3000); QCOMPARE(gameOf(paths[1]), QString("FIFA 27")); QTRY_COMPARE_WITH_TIMEOUT(list->selectedPaths().size(), 2, 3000);
         // An existing category is offered first and applied with Enter alone.
         list->selectPaths({paths[2]}); classify->click(); QVERIFY(!popup->isHidden()); QVERIFY(game->text().isEmpty());
+        // The popup is as tall as its list at each keystroke: its foot never runs over the games, longer list or shorter.
+        const auto* note = popup->findChild<QLabel*>("classify-note");
+        const auto fits = [&] { QCoreApplication::processEvents(); return suggestions->geometry().bottom() < note->geometry().top() && popup->rect().contains(note->geometry()) && popup->height() == popup->layout()->totalSizeHint().height(); };
+        QCOMPARE(suggestions->count(), 2); QVERIFY(fits()); game->setText("FIFA"); QCOMPARE(suggestions->count(), 3); QVERIFY(fits()); game->clear(); QCOMPARE(suggestions->count(), 2); QVERIFY(fits());
         QCOMPARE(suggestions->item(0)->text(), QString("FIFA 27")); QCOMPARE(suggestions->currentRow(), 0); QTest::qWait(50); QVERIFY(window.grab().save(previewPath("library-classify.png"))); QTest::keyClick(game, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(filed(2)), 5000); paths[2] = filed(2);
         QTRY_COMPARE_WITH_TIMEOUT(gameOf(paths[2]), QString("FIFA 27"), 3000);
         // The result is announced by a notification, bottom right, above the selection bar.
         auto* toast = window.findChild<QLabel*>("toast-title"); QVERIFY(toast); QTest::qWait(50); QVERIFY(window.grab().save(previewPath("library-toast.png")));
         LibraryLabels labels(directory.filePath("config/library-tags.json")); QVERIFY(labels.load(error)); for (const auto& path : paths) QCOMPARE(labels.gameFor(path, {}), QString("FIFA 27"));
-        // The rail lists the game with its count and filters on a click.
-        QPushButton* gameNav = nullptr; for (auto* button : window.findChild<QWidget*>("sidebar")->findChildren<QPushButton*>()) if (button->text() == "FIFA 27") gameNav = button;
-        QVERIFY(gameNav); gameNav->click(); QCOMPARE(clipPaths(list).size(), 3); window.findChild<QPushButton*>("nav-clips")->click();
+        // The filters above the list offer the game with its count and filter on a click; « Tous » shows every clip again.
+        const auto chip = [&window](const QString& text) -> QPushButton* { for (auto* button : window.findChild<QWidget*>("library-filters")->findChildren<QPushButton*>()) if (button->text() == text && button->isVisible()) return button; return nullptr; };
+        QTRY_VERIFY(chip("FIFA 27")); chip("FIFA 27")->click(); QCOMPARE(clipPaths(list).size(), 3); QTRY_VERIFY(chip("Tous les clips")); chip("Tous les clips")->click();
         auto* remove = window.findChild<QPushButton*>("delete-library-clips"); list->selectPaths({paths[0], paths[1]});
+        auto* protect=window.findChild<QPushButton*>("protect-clips");
+        QVERIFY(protect);protect->click();QVERIFY(protect->property("protected").toBool());
+        remove->click();QCOMPARE(asked.size(),0);protect->click();QVERIFY(!protect->property("protected").toBool());
         answerTrash(false); remove->click(); QVERIFY(safeDefault); QCOMPARE(asked.size(), 2);
+        answerTrash(true);remove->click();list->setFocus();
+        QTest::keyClick(list,Qt::Key_Z,Qt::ControlModifier);QCoreApplication::processEvents();
+        for(auto* toast:window.findChildren<QWidget*>("toast"))QVERIFY(!toast->property("pendingTrash").toBool() || !toast->isVisible());
         for (const auto& path : paths) QCOMPARE(digest(path), m_digest);
         list->selectPaths(paths); auto* search = window.findChild<QLineEdit*>("library-search");
         QVERIFY(search); search->setText("Alpha"); QCOMPARE(clipPaths(list), QStringList{paths[0]}); QCOMPARE(window.findChild<QLabel*>("library-selection-count")->text(), QStringLiteral("1 clip sélectionné"));
         answerTrash(true); remove->click();
-        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(paths[0]), 5000); QCOMPARE(asked, QStringList{"Alpha.mp4"}); QVERIFY(QFile::exists(directory.filePath("Alpha.mp4.test-trash")));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(paths[0]), 8500); QCOMPARE(asked, QStringList{"Alpha.mp4"}); QVERIFY(QFile::exists(directory.filePath("Alpha.mp4.test-trash")));
         QCOMPARE(digest(paths[1]), m_digest); QCOMPARE(digest(paths[2]), m_digest);
         search->clear(); QTRY_COMPARE_WITH_TIMEOUT(clipPaths(list).size(), 2, 5000); emit list->openRequested(paths[1]);
         auto* player = window.findChild<ClipPlayer*>(); QTRY_VERIFY_WITH_TIMEOUT(player->snapshot().loaded, 5000);
@@ -652,6 +1542,43 @@ private slots:
         answerTrash(true); editor->findChild<QPushButton*>("trash-original")->click(); QCOMPARE(asked, QStringList{"Charlie.mp4"});
         QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(paths[2]) && QFile::exists(edited) && clipPaths(list) == QStringList{edited}, 10000);
         QVERIFY(!player->snapshot().loaded); QVERIFY(labels.load(error)); QCOMPARE(labels.gameFor(edited, {}), QString("FIFA 27")); QCOMPARE(labels.gameFor(paths[2], "removed"), QString("removed")); window.close();
+    }
+    void classifyingMovesTheFilesAndTakesThemBackWhereTheyWere() {
+        QTemporaryDir directory; const auto library = directory.filePath("clips");
+        for (const auto* folder : {"Clips", "dead by daylight"}) QVERIFY(QDir().mkpath(QDir(library).filePath(folder)));
+        const auto alpha = QDir(library).filePath("Clips/Alpha.mp4"), bravo = QDir(library).filePath("Clips/Bravo.mp4"), capture = QDir(library).filePath("Clips/Capture.mp4");
+        for (const auto& path : {alpha, bravo, capture}) QVERIFY(QFile::copy(m_source, path));
+        ConfigStore store(directory.filePath("config")); auto config = AppConfig::defaults(); config.libraryPath = library; QString error; QVERIFY(store.save(config, error));
+        // Classified by an earlier version, a file stayed where it was: once the lists are read, it goes to the folder of its game.
+        { LibraryLabels labels(directory.filePath("config/library-tags.json")); QVERIFY(labels.load(error)); QVERIFY(labels.setGame(capture, "Grand Theft Auto VI", error)); }
+        MainWindow window(directory.filePath("config"));
+        window.setAttribute(Qt::WA_DontShowOnScreen); window.show(); auto* list = window.findChild<ClipListView*>("clip-library");
+        const auto gameOf = [&](const QString& path) { return list->clips()->index(list->rowOf(path), 0).data(ClipRole::Game).toString(); };
+        const auto captured = QDir(library).filePath("Grand Theft Auto VI/Capture.mp4");
+        const auto shown = [&window](const QString& text) { for (auto* label : window.findChildren<QLabel*>()) if ((label->objectName() == "toast-title" || label->objectName() == "toast-text") && label->text() == text) return true; return false; };
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(captured) && clipPaths(list).contains(captured), 5000); QVERIFY(!QFile::exists(capture)); QCOMPARE(gameOf(captured), QString("Grand Theft Auto VI"));
+        QVERIFY(shown(QStringLiteral("Un fichier classé rangé dans le dossier de son jeu")));
+        QVERIFY(shown(QStringLiteral("Classer un clip le range maintenant aussi dans le dossier du jeu. Dossier : « Grand Theft Auto VI ».")));
+        auto* classify = window.findChild<QPushButton*>("classify-clip"); auto* popup = window.findChild<LibraryPage*>("library-page")->findChild<ClassifyPopup*>();
+        auto* game = popup->findChild<QLineEdit*>("classify-game"); auto* suggestions = popup->findChild<QListWidget*>();
+        // A game whose folder was made by hand under another letter case: that folder takes the clip, the name chosen stays.
+        list->selectPaths({alpha}); classify->click(); QVERIFY(!popup->isHidden()); QCOMPARE(popup->findChild<QLabel*>("classify-note")->text(), QStringLiteral("Le fichier va dans le dossier du jeu."));
+        game->setText("Dead by Daylight"); QTest::keyClick(game, Qt::Key_Return);
+        const auto filed = QDir(library).filePath("dead by daylight/Alpha.mp4");
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(filed) && clipPaths(list).contains(filed), 5000); QVERIFY(!QFile::exists(alpha)); QCOMPARE(gameOf(filed), QString("Dead by Daylight")); QCOMPARE(digest(filed), m_digest);
+        QVERIFY(shown(QStringLiteral("Clip classé dans « Dead by Daylight »"))); QVERIFY(shown(QStringLiteral("Le fichier est dans le dossier « dead by daylight ».")));
+        QTRY_COMPARE_WITH_TIMEOUT(list->selectedPaths(), QStringList{filed}, 3000);
+        // Back to its folder of origin: where it was before, under the name of that folder.
+        classify->click(); QVERIFY(!popup->isHidden()); suggestions->setCurrentRow(suggestions->count() - 1); QCOMPARE(suggestions->currentItem()->text(), QStringLiteral("Revenir au dossier d'origine")); QTest::keyClick(game, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(alpha) && clipPaths(list).contains(alpha), 5000); QVERIFY(!QFile::exists(filed)); QCOMPARE(gameOf(alpha), QString("Clips"));
+        QVERIFY(shown(QStringLiteral("Clip rendu à son dossier d'origine"))); QVERIFY(shown(QStringLiteral("Le fichier est revenu dans « Clips ».")));
+        // A clip the editor held lets go of it for the move, and the editor follows it to its new place.
+        emit list->openRequested(bravo); auto* player = window.findChild<ClipPlayer*>(); QTRY_VERIFY_WITH_TIMEOUT(player->snapshot().loaded, 5000);
+        window.setPage(MainWindow::Library); list->selectPaths({bravo}); classify->click(); game->setText("Grand Theft Auto VI"); QTest::keyClick(game, Qt::Key_Return);
+        const auto followed = QDir(library).filePath("Grand Theft Auto VI/Bravo.mp4");
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(followed) && clipPaths(list).contains(followed), 5000); QVERIFY(!QFile::exists(bravo)); QCOMPARE(window.findChild<ClipEditor*>()->clipPath(), followed); QCOMPARE(digest(followed), m_digest);
+        LibraryLabels labels(directory.filePath("config/library-tags.json")); QVERIFY(labels.load(error)); QCOMPARE(QDir::cleanPath(labels.originOf(followed)), QDir::cleanPath(QDir(library).filePath("Clips"))); QVERIFY(labels.originOf(alpha).isEmpty());
+        window.close();
     }
     void libraryFavouritesRenameAndSortingFollowTheClip() {
         QTemporaryDir directory; const auto library = directory.filePath("clips"); QVERIFY(QDir().mkpath(QDir(library).filePath("Jeu test")));
@@ -676,6 +1603,38 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(clipPaths(list).contains(QDir(library).filePath("Charlie.mp4")), 5000);
         window.close();
     }
+    void theDiagnosticDescribesTheMachineAndSaysWhatToLookAtFirst() {
+        if (QGuiApplication::platformName()!="offscreen") return runWithPrivateClipboard();
+        QTemporaryDir directory; const auto library = directory.filePath("Clips"); QVERIFY(QDir().mkpath(library));
+        ConfigStore store(directory.filePath("config")); auto config = AppConfig::defaults(); config.libraryPath = library;
+        // A clip far bigger than any screen, taken from the first screen of the machine when it has one.
+        const auto catalog = SourceCatalog::discover(); QString screen; for (const auto& target : catalog.videoTargets) if (screen.isEmpty() && target.id.startsWith("screen:")) screen = target.id;
+        auto& video = config.profiles.first().video; video.targetId = screen; video.width = 3840; video.height = 2160;
+        QString error; QVERIFY(store.save(config, error));
+        MainWindow window(directory.filePath("config")); window.setAttribute(Qt::WA_DontShowOnScreen); window.show();
+        MachineLoad load; load.processor = 97; load.memory = 40; load.graphics = 30; load.encoder = 0; int findings = 0;
+        const auto text = window.diagnosticText(load, &findings);
+        { QFile file(previewPath("diagnostic.txt")); QVERIFY(file.open(QIODevice::WriteOnly)); file.write(text.toUtf8()); }
+        // The machine, the settings of Windows around a game, the screens and the load, before the profile and the journal.
+        for (const auto& expected : {QStringLiteral(" · diagnostic du "), QStringLiteral("Processeur : "), QStringLiteral("Mémoire : "), QStringLiteral("Windows : planification de la carte graphique par le matériel (HAGS) "), QStringLiteral("mode Jeu "), QStringLiteral("enregistrement de la Game Bar "),
+                                     QStringLiteral("Clipsapp : priorité "), QStringLiteral("Autres enregistreurs ouverts : "), QStringLiteral("Charge du PC à l'instant : processeur 97 %, mémoire 40 %, carte graphique 30 %, encodeur vidéo 0 %."), QStringLiteral("Disque des clips : "), QStringLiteral("À regarder en premier :"), QStringLiteral("Profil « "), QStringLiteral("Replay : arrêté")})
+            QVERIFY2(text.contains(expected), qPrintable(expected + QStringLiteral(" absent de\n") + text));
+        // What stands out is said in words, first: the processor given as saturated, and the clip bigger than its screen.
+        QVERIFY2(findings >= 1 && text.contains(QStringLiteral("- Le processeur est à 97 % à l'instant")), qPrintable(text));
+        QVERIFY(text.indexOf(QStringLiteral("À regarder en premier :")) < text.indexOf(QStringLiteral("Profil « ")));
+        if (!screen.isEmpty()) {
+            const auto captured = QRegularExpression(QStringLiteral("(\\d+) × (\\d+) à \\d+ Hz[^\\n]* · capturé")).match(text); QVERIFY2(captured.hasMatch(), qPrintable(text));
+            if (captured.captured(1).toInt() < 3840 && captured.captured(2).toInt() < 2160) QVERIFY2(text.contains(QStringLiteral("- Le clip est enregistré en 3840 × 2160 alors que l'écran capturé fait %1 × %2").arg(captured.captured(1), captured.captured(2))), qPrintable(text));
+        }
+        // The name of the account never leaves with it.
+        QVERIFY(!text.contains(QDir::homePath(), Qt::CaseInsensitive)); QVERIFY(!text.contains(QDir::toNativeSeparators(QDir::homePath()), Qt::CaseInsensitive));
+        // The button measures the load for a second without holding the window, then copies the whole and says how many points come first.
+        const auto before = QApplication::clipboard()->text(); window.findChild<QPushButton*>("copy-diagnostic")->click(); QCOMPARE(QApplication::clipboard()->text(), before);
+        QTRY_VERIFY_WITH_TIMEOUT(QApplication::clipboard()->text().contains(QStringLiteral("À regarder en premier")), 6000); QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("Charge du PC à l'instant : processeur ")));
+        const auto* said = window.findChild<QLabel*>("toast-title"); QVERIFY(said); QCOMPARE(said->text(), QStringLiteral("Diagnostic copié"));
+        if (!screen.isEmpty()) QVERIFY2(window.findChild<QLabel*>("toast-text")->text().contains(QStringLiteral("à regarder y figure")), qPrintable(window.findChild<QLabel*>("toast-text")->text()));
+        QApplication::clipboard()->setText(before);
+    }
     void firstLaunchWelcomesThenSettingsPresetsOnlyFillExistingSettings() {
         QTemporaryDir directory; const auto configPath = directory.filePath("config"); QString error;
         {
@@ -686,6 +1645,8 @@ private slots:
             window.findChild<QPushButton*>("onboarding-next-0")->click(); QVERIFY(window.grab().save(previewPath("onboarding.png")));
             // The quality is a step of its own, with the tiles of the settings: a size, a frequency, a preset.
             QPushButton* screen = nullptr; for (auto* tile : window.findChild<QWidget*>("onboarding")->findChildren<QPushButton*>()) if (!screen && tile->property("target").isValid()) screen = tile;
+            // The main screen is proposed before any click: it is the one captured unless another is chosen.
+            for (auto* tile : window.findChild<QWidget*>("onboarding")->findChildren<QPushButton*>()) if (tile->property("target").isValid()) QCOMPARE(tile->isChecked(), tile->property("targetLabel").toString().endsWith(QStringLiteral("principal")));
             if (screen) {
                 screen->click(); window.findChild<QPushButton*>("onboarding-next-1")->click(); QVERIFY(window.findChild<QPushButton*>("onboarding-quality-1")->isChecked());
                 window.findChild<QPushButton*>("onboarding-resolution-1440")->click(); window.findChild<QPushButton*>("onboarding-quality-2")->click(); QVERIFY(window.findChild<QPushButton*>("onboarding-quality-2")->isChecked());
@@ -701,7 +1662,7 @@ private slots:
         }
         MainWindow window(configPath); window.setAttribute(Qt::WA_DontShowOnScreen); window.show(); QVERIFY(!window.findChild<QWidget*>("onboarding")->isVisible());
         // The recording has its button beside the replay, and its own shortcut in the settings.
-        auto* record = window.findChild<QPushButton*>("record-toggle"); QVERIFY(record); QVERIFY(record->isVisible()); QVERIFY(record->isEnabled()); QCOMPARE(record->text(), QStringLiteral("Enregistrer"));
+        auto* record = window.findChild<QCheckBox*>("record-switch"); QVERIFY(record); QVERIFY(record->isVisible()); QVERIFY(record->isEnabled()); QVERIFY(!record->isChecked());
         QCOMPARE(window.findChild<QKeySequenceEdit*>("record-hotkey")->keySequence(), QKeySequence::fromString("Ctrl+Alt+F9", QKeySequence::PortableText));
         window.setPage(MainWindow::Settings); auto* fps = window.findChild<Segmented*>("fps"); auto* saveBar = window.findChild<QWidget*>("savebar"); QVERIFY(fps); QVERIFY(saveBar);
         const auto chosen = [&](const char* name) { return window.findChild<QPushButton*>(name)->isChecked(); }; const auto press = [&](const char* name) { window.findChild<QPushButton*>(name)->click(); };
@@ -792,6 +1753,7 @@ private slots:
         QThreadPool::globalInstance()->waitForDone(15000);
     }
     void aThemeIsChosenTriedSharedAndKept() {
+        if (QGuiApplication::platformName()!="offscreen") return runWithPrivateClipboard();
         QTemporaryDir directory; const auto configPath = directory.filePath("config");
         { auto config = AppConfig::defaults(); config.libraryPath = directory.filePath("clips"); QString error; QVERIFY(ConfigStore(configPath).save(config, error)); }
         MainWindow window(configPath); window.setAttribute(Qt::WA_DontShowOnScreen); window.show(); QCOMPARE(tk::accent, ThemeColors{}.accent);
@@ -821,7 +1783,7 @@ private slots:
         const auto icons = QDir(configPath).entryList({QStringLiteral("Clipsapp-*.ico")}, QDir::Files); QCOMPARE(icons.size(), 1);
         QVERIFY(QIcon(QDir(configPath).filePath(icons.first())).availableSizes().contains(QSize(256, 256)));
         // Tried and given back, the saved theme returns.
-        window.findChild<QPushButton*>("theme-preset-amber")->click(); QCOMPARE(tk::accent, themePresets().at(3).colors.accent);
+        window.findChild<QPushButton*>("theme-preset-night")->click(); QCOMPARE(tk::accent, themePresets().at(2).colors.accent);
         window.findChild<QPushButton*>("settings-revert")->click(); QCOMPARE(tk::accent, violet.colors.accent);
         // Back to the default theme, the program's own icon serves again.
         window.findChild<QPushButton*>("theme-reset")->click(); window.findChild<QPushButton*>("settings-save")->click();
@@ -861,37 +1823,38 @@ private slots:
         QVERIFY(dark.background.lightnessF() <= 0.221); QVERIFY(dark.text.lightnessF() >= 0.719);
         QCOMPARE(themeFromSettings(themeSettings(ThemeColors{})), ThemeColors{}); QVERIFY(themeSettings(ThemeColors{}).background.isEmpty());
     }
-    void theStripShowsTheReplayAndTheRecordingEachInItsOwnBox() {
-        ReplayStrip strip; strip.resize(1400, 60); strip.setAttribute(Qt::WA_DontShowOnScreen); strip.show();
+    void theStripShowsTheReplayAndTheRecordingEachInItsTile() {
+        ReplayStrip strip; strip.resize(1314, 60); strip.setAttribute(Qt::WA_DontShowOnScreen); strip.show();
         auto* replayBox = strip.findChild<QWidget*>("replay-status"); auto* recordBox = strip.findChild<QWidget*>("record-status");
-        auto* record = strip.findChild<QPushButton*>("record-toggle"); auto* primary = strip.findChild<QPushButton*>("replay-primary"); auto* secondary = strip.findChild<QPushButton*>("replay-secondary");
+        auto* replaySwitch = strip.findChild<QCheckBox*>("replay-switch"); auto* recordSwitch = strip.findChild<QCheckBox*>("record-switch"); auto* primary = strip.findChild<QPushButton*>("replay-primary");
+        QVERIFY(replayBox && recordBox && replaySwitch && recordSwitch && primary); QVERIFY(!strip.findChild<QWidget*>("record-toggle")); QVERIFY(!strip.findChild<QWidget*>("replay-secondary"));
         ReplayView view; view.hotkey = "Alt+F10"; view.recordHotkey = "Ctrl+Alt+F9"; view.capacity = 60; view.liveSummary = QStringLiteral("1440p 60 FPS · h264_nvenc"); view.profileSummary = QStringLiteral("Profil Principal · Écran 1");
         const auto shot = [&](const QString& name) { QApplication::processEvents(); QVERIFY(strip.grab().save(previewPath(name))); };
-        // Nothing runs: the replay's box says so; one button records, the other starts the replay.
-        strip.apply(view); QVERIFY(replayBox->isVisible()); QVERIFY(!recordBox->isVisible()); QCOMPARE(record->text(), QStringLiteral("Enregistrer")); QCOMPARE(primary->text(), QStringLiteral("Démarrer le replay")); QVERIFY(!secondary->isVisible()); shot("strip-idle.png");
-        // The replay alone, in green: save and stop it.
+        // Nothing runs: both tiles say so, their switches off; there is nothing to save yet.
+        strip.apply(view); QVERIFY(replayBox->isVisible()); QVERIFY(recordBox->isVisible()); QVERIFY(!replaySwitch->isChecked()); QVERIFY(!recordSwitch->isChecked()); QVERIFY(replaySwitch->isEnabled());
+        QVERIFY(primary->text().isEmpty());QCOMPARE(primary->parentWidget(),replayBox);QCOMPARE(primary->accessibleName(),QStringLiteral("Sauvegarder le clip")); QVERIFY(!primary->isEnabled()); shot("strip-idle.png");
+        // The replay alone: its switch on, the clip can be saved.
         view.state = ReplayView::Running; view.seconds = 60; view.bytes = 27 << 20; view.canSave = true; strip.apply(view);
-        QVERIFY(replayBox->isVisible()); QVERIFY(!recordBox->isVisible()); QCOMPARE(primary->text(), QStringLiteral("Sauvegarder le clip")); QVERIFY(secondary->isVisible()); QCOMPARE(secondary->text(), QStringLiteral("Arrêter replay")); shot("strip-replay.png");
-        // The recording alone, in red: no replay bar, the replay can be started, nothing stops a replay that does not run.
+        QVERIFY(replaySwitch->isChecked()); QVERIFY(!recordSwitch->isChecked()); QVERIFY(primary->isEnabled()); shot("strip-replay.png");
+        // The recording alone: its switch on, nothing to save from a replay that does not run.
         view.replay = false; view.recording = true; view.recordingSeconds = 79; view.recordingBytes = 31 << 20; view.seconds = 0; view.canSave = false; strip.apply(view);
-        QVERIFY(!replayBox->isVisible()); QVERIFY(recordBox->isVisible()); QCOMPARE(record->text(), QStringLiteral("Arrêter l'enregistrement")); QCOMPARE(primary->text(), QStringLiteral("Démarrer le replay")); QVERIFY(!secondary->isVisible()); shot("strip-recording.png");
-        // Both: two boxes side by side, each with its own buttons.
-        view.replay = true; view.seconds = 60; view.canSave = true; strip.apply(view);
-        QVERIFY(replayBox->isVisible()); QVERIFY(recordBox->isVisible()); QCOMPARE(primary->text(), QStringLiteral("Sauvegarder le clip")); QVERIFY(secondary->isVisible()); QCOMPARE(secondary->text(), QStringLiteral("Arrêter replay"));
+        QVERIFY(!replaySwitch->isChecked()); QVERIFY(recordSwitch->isChecked()); QVERIFY(!primary->isEnabled()); shot("strip-recording.png");
+        // Both: two tiles side by side, each with its switch on.
+        view.replay = true; view.seconds = 60; view.canSave = true; strip.apply(view); QVERIFY(replaySwitch->isChecked()); QVERIFY(recordSwitch->isChecked()); QVERIFY(primary->isEnabled());
         // At any width, refreshed again and again as the replay does twice a second, it keeps one look,
         // and that look fits: it never hesitates between the full one and the compact one.
         for (const auto& shown : {std::pair{true, false}, std::pair{true, true}}) {
             auto steady = view; steady.replay = shown.first; steady.recording = shown.second; steady.seconds = 60; steady.bytes = 220 << 20; steady.liveSummary = QStringLiteral("EA SPORTS FC™ 27 détecté · 1440p 60 FPS · h264_nvenc");
-            for (int width = 980; width <= 1400; width += 20) {
+            for (int width = 894; width <= 1314; width += 20) {
                 strip.apply(steady); QApplication::processEvents(); strip.resize(width, 60); QApplication::processEvents();
-                const auto first = secondary->text(); strip.apply(steady); QApplication::processEvents(); strip.apply(steady); QApplication::processEvents();
-                QVERIFY2(secondary->text() == first, qPrintable(QStringLiteral("%1 px : %2 puis %3").arg(width).arg(first, secondary->text())));
+                const auto first = primary->text(); strip.apply(steady); QApplication::processEvents(); strip.apply(steady); QApplication::processEvents();
+                QVERIFY2(primary->text() == first, qPrintable(QStringLiteral("%1 px : %2 puis %3").arg(width).arg(first, primary->text())));
                 for (auto* layout : strip.findChildren<QLayout*>()) layout->invalidate(); strip.layout()->invalidate();
-                QVERIFY2(strip.layout()->minimumSize().width() <= width, qPrintable(QStringLiteral("%1 px, replay %2, enregistrement %3, %4 : %5 nécessaires").arg(width).arg(shown.first).arg(shown.second).arg(secondary->text()).arg(strip.layout()->minimumSize().width())));
+                QVERIFY2(strip.layout()->minimumSize().width() <= width, qPrintable(QStringLiteral("%1 px, replay %2, enregistrement %3 : %4 nécessaires").arg(width).arg(shown.first).arg(shown.second).arg(strip.layout()->minimumSize().width())));
             }
         }
-        // Both fit the window at its usual width and at its narrowest, beside the brand.
-        for (const int width : {1220, 980}) {
+        // Both fit beside the side bar, at the usual width of the window and at its narrowest.
+        for (const int width : {1220 - 86, 980 - 86}) {
             strip.resize(width, 60); QApplication::processEvents(); strip.apply(view); QApplication::processEvents(); strip.resize(width, 60); QApplication::processEvents();
             QVERIFY2(strip.layout()->minimumSize().width() <= width, qPrintable(QStringLiteral("%1 > %2").arg(strip.layout()->minimumSize().width()).arg(width)));
             QCOMPARE(strip.width(), width); shot(QStringLiteral("strip-both-%1.png").arg(width));
@@ -910,12 +1873,20 @@ private slots:
         window.setPage(MainWindow::Settings); window.findChild<QPushButton*>("settings-tab-2")->click();
         auto* sound = window.findChild<QCheckBox*>("clip-saved-sound"); sound->setChecked(!sound->isChecked()); window.findChild<QPushButton*>("settings-save")->click(); QVERIFY(tray->isVisible());
         QStringList entries; for (const auto* action : menu->actions()) if (!action->isSeparator()) entries.append(action->text());
-        QCOMPARE(entries, QStringList({QStringLiteral("Ouvrir Clipsapp"), QStringLiteral("Sauvegarder le clip"), QStringLiteral("Prendre un screenshot"), QStringLiteral("Démarrer un enregistrement"), QStringLiteral("Démarrer le replay"), QStringLiteral("Quitter Clipsapp")}));
+        QCOMPARE(entries, QStringList({QStringLiteral("Ouvrir Clipsapp"), QStringLiteral("Sauvegarder le clip"), QStringLiteral("Capturer une zone"), QStringLiteral("Prendre un screenshot"), QStringLiteral("Démarrer un enregistrement"), QStringLiteral("Démarrer le replay"), QStringLiteral("Quitter Clipsapp")}));
         QVERIFY(!menu->actions().at(2)->isEnabled());
         // Closing hides the window and ends nothing; unsaved settings are not asked about, they are still there.
+        auto* replay = window.findChild<ReplayEngine*>(); QVERIFY(replay);
+        QCOMPARE(replay->windowMode(), CaptureWindow::Visible);
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        window.showMinimized(); QTRY_COMPARE(replay->windowMode(), CaptureWindow::Minimized);
+        window.showNormal(); QTRY_COMPARE(replay->windowMode(), CaptureWindow::Visible);
+        window.setAttribute(Qt::WA_DontShowOnScreen, false);
         sound->setChecked(!sound->isChecked()); QVERIFY(!window.close()); QVERIFY(window.isHidden()); QVERIFY(tray->isVisible());
+        QCOMPARE(replay->windowMode(), CaptureWindow::Tray);
         window.setAttribute(Qt::WA_DontShowOnScreen); emit tray->activated(QSystemTrayIcon::Context); QVERIFY(window.isHidden());
         emit tray->activated(QSystemTrayIcon::Trigger); QVERIFY(window.isVisible()); QVERIFY(!window.findChild<QWidget*>("savebar")->isHidden());
+        QCOMPARE(replay->windowMode(), CaptureWindow::Visible);
         window.findChild<QPushButton*>("settings-revert")->click(); window.setAttribute(Qt::WA_DontShowOnScreen, false);
         QVERIFY(!window.close()); QVERIFY(window.isHidden());
         // "Quitter", in the menu of the icon, is what ends the application: the icon leaves with it.
@@ -946,6 +1917,42 @@ private slots:
         player.setPlaying(true); QTRY_VERIFY_WITH_TIMEOUT(player.snapshot().positionMs > 300, 3000); QCOMPARE(player.snapshot().image.size(), QSize(384, 384)); player.close();
         ClipPlayer preview(nullptr, false); preview.load(m_source); QTRY_VERIFY_WITH_TIMEOUT(preview.snapshot().loaded && !preview.snapshot().loading, 5000); QCOMPARE(preview.snapshot().image.size(), m_info.size); preview.close();
         QCOMPARE(digest(m_source), m_digest);
+    }
+    void theFullScreenViewerHidesTheEditorsImageUntilItLeaves() {
+        // A real window, out of sight: the editor's image is then shown by the graphics card, in a window
+        // of its own that Windows draws above anything placed over it, the viewer included.
+        QWidget window; window.setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus); window.setAttribute(Qt::WA_ShowWithoutActivating);
+        auto* layout = new QVBoxLayout(&window); auto* editor = new ClipEditor; layout->addWidget(editor);
+        window.resize(1000, 640); window.move(-6000, -6000); window.show(); editor->openClip(m_source);
+        auto* canvas = editor->findChild<VideoCanvas*>(); QTRY_VERIFY_WITH_TIMEOUT(editor->ready(), 5000);
+        if (!canvas->surface()) QSKIP("No direct display by the graphics card on this machine.");
+        if (auto* play = editor->findChild<QPushButton*>("play-pause")) play->click();
+        QTRY_VERIFY_WITH_TIMEOUT(canvas->surface()->isVisible(), 5000); editor->pausePlayback();
+        const HWND image = HWND(canvas->surface()->winId());
+        ClipViewer viewer(&window); viewer.setProperty("windowed", true); viewer.setVolume(0); viewer.open({m_source}, 0);
+        QVERIFY(viewer.isVisible()); QVERIFY(!canvas->surface()->isVisible()); QVERIFY(!IsWindowVisible(image));
+        // The editor asking for its image meanwhile, as when the window changes size, does not bring it back.
+        canvas->surface()->show(); window.resize(1100, 700); QTest::qWait(300); QVERIFY(!IsWindowVisible(image));
+        // The viewer's own image is not concerned.
+        if (auto* own = viewer.findChild<VideoSurface*>()) { QTRY_VERIFY_WITH_TIMEOUT(own->isVisible(), 5000); }
+        viewer.finish(); QVERIFY(canvas->surface()->isVisible()); QVERIFY(IsWindowVisible(image));
+    }
+    void viewersInsideTheWindowTakeTheKeysAndClicksWindowsSends() {
+        // As on screen: the viewer has a window of its own inside the main one, and the keys and clicks
+        // come through the window, as Windows sends them, not straight to the widget.
+        QWidget window; window.setAttribute(Qt::WA_DontShowOnScreen); window.resize(800, 480); window.show();
+        ClipViewer viewer(&window); viewer.setAttribute(Qt::WA_NativeWindow); QSignalSpy closed(&viewer, &ClipViewer::closed);
+        auto* player = viewer.findChild<ClipPlayer*>(); viewer.open({m_source}, 0); QVERIFY(viewer.isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(player->snapshot().playing, 5000);
+        // Nothing modal: a modal window inside the main one would block the main one, and itself with it.
+        QCOMPARE(QGuiApplication::modalWindow(), nullptr);
+        QTest::keyClick(window.windowHandle(), Qt::Key_Space); QTRY_VERIFY_WITH_TIMEOUT(!player->snapshot().playing, 3000);
+        QTest::mouseClick(viewer.windowHandle(), Qt::LeftButton, {}, QPoint(400, 240)); QTRY_VERIFY_WITH_TIMEOUT(player->snapshot().playing, 3000);
+        QTest::keyClick(window.windowHandle(), Qt::Key_Escape); QCOMPARE(closed.size(), 1); QVERIFY(viewer.isHidden());
+        QTemporaryDir directory; const auto picture = directory.filePath("un.png"); { QImage image(64, 36, QImage::Format_RGB32); image.fill(Qt::red); QVERIFY(image.save(picture)); }
+        ImageViewer images(&window); images.setAttribute(Qt::WA_NativeWindow); QSignalSpy left(&images, &ImageViewer::closed); images.open({picture}, 0); QVERIFY(images.isVisible());
+        QCOMPARE(QGuiApplication::modalWindow(), nullptr);
+        QTest::keyClick(window.windowHandle(), Qt::Key_Escape); QCOMPARE(left.size(), 1); QVERIFY(images.isHidden());
     }
     void fullScreenViewerPlaysAtItsOwnSizeWalksThePlaylistAndHandsThePositionBack() {
         QTemporaryDir directory; const auto second = directory.filePath(QStringLiteral("Deuxième clip.mp4")); QVERIFY(QFile::copy(m_source, second));
@@ -1013,6 +2020,8 @@ private slots:
         QTest::mouseMove(list->viewport(), spot.toPoint()); QVERIFY(window.grab().save(previewPath("library-hover.png")));
         emit list->actionRequested(ClipRowDelegate::Play, listed[1], {});
         auto* viewer = window.findChild<ClipViewer*>(); QVERIFY(viewer); QVERIFY(viewer->isVisible()); QCOMPARE(viewer->currentPath(), listed[1]); QCOMPARE(viewer->findChild<QLabel*>("viewer-count")->text(), QStringLiteral("2 sur 2"));
+        // Over the main window, not in a window of its own: Discord lists a single Clipsapp to share.
+        QVERIFY(!viewer->isWindow()); QCOMPARE(viewer->window(), &window); QCOMPARE(viewer->geometry(), window.rect());
         auto* showing = viewer->findChild<ClipPlayer*>(); QTRY_VERIFY_WITH_TIMEOUT(showing->snapshot().playing && !viewer->image().isNull(), 5000);
         // The window finds its size: the image follows, without loading the clip again.
         viewer->resize(600, 360); const auto ratio = viewer->devicePixelRatioF(); const QSize screen(qRound(600 * ratio), qRound(360 * ratio));
@@ -1031,7 +2040,9 @@ private slots:
         auto* editing = editor->findChild<ClipPlayer*>(); editing->seek(1200); QTRY_VERIFY_WITH_TIMEOUT(!editing->snapshot().loading && editing->snapshot().positionMs == 1200, 3000);
         button->click(); QVERIFY(viewer->isVisible()); QCOMPARE(viewer->currentPath(), first); QVERIFY(viewer->findChild<QLabel*>("viewer-count")->isHidden());
         QTRY_VERIFY_WITH_TIMEOUT(showing->snapshot().playing && showing->snapshot().positionMs >= 1200, 5000);
-        QTRY_COMPARE_WITH_TIMEOUT(viewer->image().size(), QSize(160, 192).scaled(screen, Qt::KeepAspectRatio), 3000);
+        // Opened again, the viewer covers the whole window once more.
+        QCOMPARE(viewer->geometry(), window.rect()); const QSize covered(qRound(viewer->width() * ratio), qRound(viewer->height() * ratio));
+        QTRY_COMPARE_WITH_TIMEOUT(viewer->image().size(), QSize(160, 192).scaled(covered, Qt::KeepAspectRatio), 3000);
         QTest::keyClick(viewer, Qt::Key_Space); QTRY_VERIFY_WITH_TIMEOUT(!showing->snapshot().playing && !showing->snapshot().loading, 3000); const auto stopped = showing->snapshot().positionMs; QVERIFY(stopped >= 1200);
         QTest::keyClick(viewer, Qt::Key_Escape); QVERIFY(viewer->isHidden()); QTRY_COMPARE_WITH_TIMEOUT(editing->snapshot().positionMs, stopped, 3000); QVERIFY(!editing->snapshot().playing); QCOMPARE(editor->currentEdit().crop.width(), 160);
         QCOMPARE(digest(first), m_digest); window.close();
@@ -1116,24 +2127,27 @@ private slots:
 #endif
     }
     void replayStripWritesEveryStateInFull() {
-        QWidget board; board.setAttribute(Qt::WA_DontShowOnScreen); board.resize(1220, 8 * 68 + 8); QList<ReplayStrip*> strips;
-        const auto add = [&](const ReplayView& view) { auto* strip = new ReplayStrip(&board); strip->setGeometry(0, 8 + int(strips.size()) * 68, 1220, 60); strip->apply(view); strips.append(strip); return strip; };
+        QWidget board; board.setAttribute(Qt::WA_DontShowOnScreen); board.resize(1134, 8 * 68 + 8); QList<ReplayStrip*> strips;
+        const auto add = [&](const ReplayView& view) { auto* strip = new ReplayStrip(&board); strip->setGeometry(0, 8 + int(strips.size()) * 68, 1134, 60); strip->apply(view); strips.append(strip); return strip; };
         ReplayView view; view.profileSummary = QStringLiteral("Profil Principal · Écran 1 · 60 dernières secondes · 3 pistes"); view.liveSummary = QStringLiteral("Valorant détecté · 1080p 60 FPS · NVENC"); view.hotkey = "Ctrl+Alt+F10"; view.capacity = 60;
-        const auto primary = [](ReplayStrip* strip) { return strip->findChild<QPushButton*>("replay-primary"); }; const auto secondary = [](ReplayStrip* strip) { return strip->findChild<QPushButton*>("replay-secondary"); };
-        auto* idle = add(view); QCOMPARE(primary(idle)->text(), QStringLiteral("Démarrer le replay")); QVERIFY(primary(idle)->isEnabled()); QVERIFY(secondary(idle)->isHidden());
-        view.state = ReplayView::Starting; auto* starting = add(view); QCOMPARE(primary(starting)->text(), QStringLiteral("Sauvegarder le clip")); QVERIFY(!primary(starting)->isEnabled()); QCOMPARE(secondary(starting)->text(), QStringLiteral("Annuler"));
+        const auto primary = [](ReplayStrip* strip) { return strip->findChild<QPushButton*>("replay-primary"); }; const auto replaySwitch = [](ReplayStrip* strip) { return strip->findChild<QCheckBox*>("replay-switch"); };
+        auto* idle = add(view); QCOMPARE(primary(idle)->accessibleName(),QStringLiteral("Sauvegarder le clip")); QVERIFY(!primary(idle)->isEnabled()); QVERIFY(!replaySwitch(idle)->isChecked()); QVERIFY(replaySwitch(idle)->isEnabled());
+        view.state = ReplayView::Starting; auto* starting = add(view); QVERIFY(!primary(starting)->isEnabled()); QVERIFY(replaySwitch(starting)->isChecked()); QVERIFY(replaySwitch(starting)->toolTip().contains(QStringLiteral("Annuler le démarrage du replay")));
         view.state = ReplayView::Running; view.canSave = true; view.seconds = 42.2; view.bytes = 137888563; auto* filling = add(view);
-        QVERIFY(primary(filling)->isEnabled()); QCOMPARE(secondary(filling)->text(), QStringLiteral("Arrêter replay")); QCOMPARE(filling->findChild<QLabel*>("replay-seconds")->text(), QStringLiteral("42 s sur 60 s"));
-        view.seconds = 60.4; view.bytes = 197132288; auto* full = add(view); QCOMPARE(full->findChild<QLabel*>("replay-seconds")->text(), QStringLiteral("60 s prêtes"));
-        view.saving = true; auto* saving = add(view); QCOMPARE(primary(saving)->text(), QStringLiteral("Sauvegarde…")); QVERIFY(!primary(saving)->isEnabled());
+        QVERIFY(primary(filling)->isEnabled()); QVERIFY(replaySwitch(filling)->toolTip().contains(QStringLiteral("Arrêter le replay"))); QVERIFY(replaySwitch(filling)->accessibleDescription().contains("00:42 / 01:00"));
+        view.seconds = 60.4; view.bytes = 197132288; auto* full = add(view); QVERIFY(replaySwitch(full)->accessibleDescription().contains("01:00 / 01:00"));
+        view.saving = true; auto* saving = add(view); QVERIFY(primary(saving)->toolTip().contains(QStringLiteral("Écriture"))); QVERIFY(!primary(saving)->isEnabled());
         view.saving = false; view.warning = QStringLiteral("La capture de fenêtre ajoute un cadre jaune aux clips."); view.canFixWarning = true; auto* warned = add(view);
         QSignalSpy wholeScreen(warned, &ReplayStrip::fullScreenRequested); QVERIFY(!warned->findChild<QPushButton*>("replay-capture-screen")->isHidden()); warned->findChild<QPushButton*>("replay-capture-screen")->click(); QCOMPARE(wholeScreen.size(), 1);
         QVERIFY(full->findChild<QPushButton*>("replay-capture-screen")->isHidden());
+        // An error offers to try again, and the settings, where it is said.
         view = {}; view.state = ReplayView::Error; view.error = QStringLiteral("L'encodeur NVENC ne répond plus. Les clips déjà sauvegardés ne sont pas touchés."); auto* failed = add(view);
-        QSignalSpy retried(failed, &ReplayStrip::startRequested), settings(failed, &ReplayStrip::settingsRequested); QCOMPARE(primary(failed)->text(), QStringLiteral("Réessayer")); primary(failed)->click(); secondary(failed)->click(); QCOMPARE(retried.size(), 1); QCOMPARE(settings.size(), 1);
-        view = {}; view.state = ReplayView::Stopping; auto* stopping = add(view); QVERIFY(!primary(stopping)->isEnabled()); QVERIFY(secondary(stopping)->isHidden());
-        // The save button asks for a save only while the replay runs; otherwise it starts it.
-        QSignalSpy saved(full, &ReplayStrip::saveRequested), started(idle, &ReplayStrip::startRequested); primary(full)->click(); primary(idle)->click(); QCOMPARE(saved.size(), 1); QCOMPARE(started.size(), 1);
+        QSignalSpy retried(failed, &ReplayStrip::startRequested), settings(failed, &ReplayStrip::settingsRequested); QVERIFY(!replaySwitch(failed)->isChecked());QVERIFY(replaySwitch(failed)->toolTip().contains("NVENC"));
+        failed->findChild<QPushButton*>("replay-retry")->click(); failed->findChild<QPushButton*>("replay-open-settings")->click(); QCOMPARE(retried.size(), 1); QCOMPARE(settings.size(), 1);
+        view = {}; view.state = ReplayView::Stopping; auto* stopping = add(view); QVERIFY(!primary(stopping)->isEnabled()); QVERIFY(!replaySwitch(stopping)->isEnabled());
+        // The save button saves while the replay runs; the switch starts and stops it.
+        QSignalSpy saved(full, &ReplayStrip::saveRequested), started(idle, &ReplayStrip::startRequested), stopped(full, &ReplayStrip::stopRequested); primary(full)->click(); replaySwitch(idle)->click(); replaySwitch(full)->click();
+        QCOMPARE(saved.size(), 1); QCOMPARE(started.size(), 1); QCOMPARE(stopped.size(), 1);
         board.show(); QTest::qWait(50); QVERIFY(board.grab().save(previewPath("replay-strip-states.png")));
     }
     void rapidSeeksKeepTheUiResponsiveAndTheLastRequestWins() {
@@ -1184,7 +2198,7 @@ private slots:
     void startupSettingsChooseWhenTheReplayStartsByItself() {
         QTemporaryDir directory; const auto configPath = directory.filePath("config"); QString error;
         { auto config = AppConfig::defaults(); config.libraryPath = directory.filePath("clips"); QVERIFY(ConfigStore(configPath).save(config, error)); }
-        MainWindow window(configPath); window.setAttribute(Qt::WA_DontShowOnScreen); window.show(); window.setPage(MainWindow::Settings); window.findChild<QPushButton*>("settings-tab-2")->click();
+        MainWindow window(configPath); window.setAttribute(Qt::WA_DontShowOnScreen); window.show(); window.setPage(MainWindow::Settings); window.findChild<QPushButton*>("settings-tab-4")->click();
         auto* settings = window.findChild<SettingsPage*>(); auto* mode = window.findChild<QComboBox*>("auto-replay"); auto* games = window.findChild<QWidget*>("replay-games"); auto* hint = window.findChild<QLabel*>("auto-replay-hint");
         QVERIFY(settings); QVERIFY(mode); QVERIFY(games); QVERIFY(hint);
         // Nothing starts by itself at first; a copy that does not manage the session has no switch for it.
@@ -1213,6 +2227,32 @@ private slots:
         top.show(); QCoreApplication::processEvents();
         VideoSurface::raiseAbove(toast);
         QVERIFY(toast->internalWinId()); QVERIFY(!page->internalWinId()); QVERIFY(!pages->internalWinId());
+    }
+    // Windows keeps its own order among the windows of the widgets raised above a video. The buttons laid over
+    // the image of the editor, raised after a first full-screen view, stood in front of the next one as a black rectangle.
+    void theFullScreenViewStaysInFrontOfTheButtonsLaidOverTheVideo() {
+        // As once a clip was shown by the card: only what is raised above the video gets a window, never its neighbours.
+        QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
+        QWidget top; top.setProperty("directVideo", true); top.setAttribute(Qt::WA_DontShowOnScreen); top.resize(320, 200);
+        auto* page = new QWidget(&top); auto* buttons = new QLabel(QStringLiteral("Cadrer"), page); auto* toast = new QLabel(QStringLiteral("Clip sauvegardé"), page); new QWidget(page);
+        auto* view = new QWidget(&top); view->setProperty("windowed", true); view->setAttribute(Qt::WA_DontCreateNativeAncestors); view->setAttribute(Qt::WA_NativeWindow); view->hide();
+        top.show(); QCoreApplication::processEvents();
+        // Which of two windows of the same parent Windows puts in front.
+        const auto inFront = [&top](QWidget* one, QWidget* other) {
+            for (HWND window = GetWindow(reinterpret_cast<HWND>(top.winId()), GW_CHILD); window; window = GetWindow(window, GW_HWNDNEXT)) {
+                if (window == reinterpret_cast<HWND>(one->internalWinId())) return true;
+                if (window == reinterpret_cast<HWND>(other->internalWinId())) return false;
+            }
+            return false;
+        };
+        WindowCover cover(view, [] {}); cover.show(); QVERIFY(view->internalWinId()); view->hide(); cover.release();
+        // The editor opens a clip: its buttons get their window, in front of everything.
+        VideoSurface::raiseAbove(buttons); QVERIFY(buttons->internalWinId()); QVERIFY(inFront(buttons, view));
+        // The view comes back, already the last widget of the window for Qt: it goes in front all the same.
+        cover.show(); QVERIFY(view->isVisible()); QVERIFY(inFront(view, buttons));
+        // And stays there when something else is raised above the video meanwhile.
+        VideoSurface::raiseAbove(toast); QVERIFY(toast->internalWinId()); QVERIFY(inFront(view, toast)); QVERIFY(inFront(view, buttons));
+        view->hide(); cover.release();
     }
     void theCropIsDrawnWithTheMouseOverTheVideoShownByTheCard() {
         // Shown by the graphics card, the image lies in a window of its own: Windows hands it the mouse, not the view.
@@ -1257,7 +2297,7 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(width->value() < 300, qPrintable(describe()), 2000); QVERIFY(width->value() > 40); QVERIFY(height->value() < 180);
         editor.suspend();
     }
-    void screenshotsHaveTheirPageAndTheRailShowsTheGamesOfWhatIsOnScreen() {
+    void screenshotsHaveTheirPageAndEachPageOffersTheGamesOfWhatItShows() {
         QTemporaryDir directory; const auto library = directory.filePath("clips"); QVERIFY(QDir().mkpath(library + "/ARC Raiders"));
         QVERIFY(QFile::copy(m_source, library + "/ARC Raiders/clip.mp4"));
         QImage picture(160, 90, QImage::Format_RGB32); picture.fill(Qt::darkCyan);
@@ -1266,18 +2306,18 @@ private slots:
         MainWindow window(directory.filePath("config")); window.setAttribute(Qt::WA_DontShowOnScreen); window.show();
         auto* clips = window.findChild<ClipListView*>("clip-library"); auto* shots = window.findChild<ClipListView*>("screenshot-library"); QVERIFY(clips); QVERIFY(shots);
         QTRY_COMPARE_WITH_TIMEOUT(clipPaths(clips).size(), 1, 5000); QTRY_COMPARE_WITH_TIMEOUT(clipPaths(shots).size(), 2, 5000);
-        const auto height = [&window](const char* name) { return window.findChild<QScrollArea*>(name)->maximumHeight(); };
-        // On the clips, their games; those of the screenshots wait for their page.
-        QVERIFY(height("nav-games") > 0); QCOMPARE(height("nav-screenshot-games"), 0);
+        // Each page offers the games of what it shows, as filters at its top.
+        const auto chips = [&window](const char* strip) { QStringList names; for (auto* chip : window.findChild<QWidget*>(strip)->findChildren<QPushButton*>()) if (!chip->text().isEmpty()) names << chip->text(); return names; };
+        QTRY_VERIFY(chips("library-filters").contains("ARC Raiders")); QVERIFY(!chips("library-filters").contains("EA SPORTS FC 27"));
         window.findChild<QPushButton*>("nav-screenshots")->click(); QVERIFY(window.findChild<QWidget*>("screenshots-page")->isVisible());
-        QCOMPARE(height("nav-games"), 0); QCOMPARE(height("nav-screenshot-games"), 3 * 31 + 3);
+        QTRY_VERIFY(chips("screenshots-filters").contains("EA SPORTS FC 27")); QVERIFY(chips("screenshots-filters").contains("ARC Raiders"));
         QVERIFY(window.grab().save(previewPath("screenshots.png")));
         // A game of the screenshots filters their list.
-        // New rows show on the next turn of the event loop.
         QPushButton* fc = nullptr;
-        QTRY_VERIFY((fc = [&window]() -> QPushButton* { for (auto* button : window.findChild<QScrollArea*>("nav-screenshot-games")->findChildren<QPushButton*>()) if (button->property("game").toString() == "EA SPORTS FC 27" && button->isVisible()) return button; return nullptr; }())); fc->click(); QCOMPARE(clipPaths(shots), QStringList({library + "/Screenshots/EA SPORTS FC 27/but.png"}));
-        window.findChild<QPushButton*>("nav-settings")->click(); QCOMPARE(height("nav-games"), 0); QCOMPARE(height("nav-screenshot-games"), 0);
-        window.findChild<QPushButton*>("nav-clips")->click(); QVERIFY(height("nav-games") > 0); QCOMPARE(height("nav-screenshot-games"), 0);
+        QTRY_VERIFY((fc = [&window]() -> QPushButton* { for (auto* button : window.findChild<QWidget*>("screenshots-filters")->findChildren<QPushButton*>()) if (button->text() == "EA SPORTS FC 27" && button->isVisible()) return button; return nullptr; }())); fc->click(); QCOMPARE(clipPaths(shots), QStringList({library + "/Screenshots/EA SPORTS FC 27/but.png"}));
+        // The page keeps its filter while another is shown.
+        window.findChild<QPushButton*>("nav-clips")->click(); QCOMPARE(clipPaths(clips).size(), 1);
+        window.findChild<QPushButton*>("nav-screenshots")->click(); QCOMPARE(clipPaths(shots), QStringList({library + "/Screenshots/EA SPORTS FC 27/but.png"}));
         window.close();
     }
     void theScreenshotEditorSavesACroppedCopyAndKeepsTheOriginal() {
@@ -1315,7 +2355,16 @@ private slots:
         width->setValue(160); window.findChild<QSpinBox*>("crop-height")->setValue(96); window.findChild<QPushButton*>("editor-screenshot")->click();
         QTRY_COMPARE_WITH_TIMEOUT(QDir(folder).entryList({"*.png"}, QDir::Files).size(), 2, 5000);
         bool framed = false; for (const auto& name : QDir(folder).entryList({"*.png"}, QDir::Files)) framed |= QImage(QDir(folder).filePath(name)).size() == QSize(160, 96);
-        QVERIFY(framed); window.close();
+        QVERIFY(framed);
+        // A clip larger than the preview of the editor (1280 × 720 at most) is kept at its own size, and framed in its own pixels.
+        const auto large = library + "/ARC Raiders/large.mp4";
+        { QProcess encoder; encoder.start(QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe"), {"-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=1600x900:rate=30", "-t", "1", "-c:v", "libopenh264", "-pix_fmt", "yuv420p", large});
+          QVERIFY(encoder.waitForFinished(30000)); QCOMPARE(encoder.exitCode(), 0); }
+        emit list->openRequested(large); QTRY_VERIFY_WITH_TIMEOUT(width->isEnabled() && width->value() == 1600, 8000);
+        const auto taken = [&folder](const QSize& size) { for (const auto& name : QDir(folder).entryList({"*.png"}, QDir::Files)) if (QImage(QDir(folder).filePath(name)).size() == size) return true; return false; };
+        window.findChild<QPushButton*>("editor-screenshot")->click(); QTRY_VERIFY_WITH_TIMEOUT(taken(QSize(1600, 900)), 8000);
+        window.findChild<QSpinBox*>("crop-x")->setValue(800); width->setValue(800); window.findChild<QSpinBox*>("crop-height")->setValue(450); window.findChild<QPushButton*>("editor-screenshot")->click();
+        QTRY_VERIFY_WITH_TIMEOUT(taken(QSize(800, 450)), 8000); window.close();
     }
     void aGameKeepsItsOwnVolumesAndTheOthersKeepTheUsualOnes() {
         QTemporaryDir directory; const auto library = directory.filePath("clips");
@@ -1330,7 +2379,7 @@ private slots:
             QTest::qWait(50); return window.findChild<QSlider*>("track-volume-1");
         };
         auto* game = open(arc); QVERIFY(game); QCOMPARE(game->value(), 100); game->setValue(40);
-        auto* keep = window.findChild<QPushButton*>("keep-mix"); QTRY_VERIFY(keep->isVisible()); QCOMPARE(keep->text(), QStringLiteral("Garder ces volumes pour ARC Raiders")); keep->click();
+        window.findChild<Segmented*>("editor-tabs")->setCurrentIndex(2); auto* keep = window.findChild<QPushButton*>("keep-mix"); QTRY_VERIFY(keep->isVisible()); QCOMPARE(keep->text(), QStringLiteral("Garder ces volumes pour ARC Raiders")); keep->click();
         AppConfig stored; QString error; QVERIFY(ConfigStore(configPath).load(stored, error));
         QCOMPARE(stored.gameMixes.value("ARC Raiders").value("jeu"), 0.4); QVERIFY(stored.defaultMix.isEmpty());
         // The clips of another game open as before; those of the game, with its levels.
@@ -1356,18 +2405,26 @@ private slots:
         QTemporaryDir directory; const auto configPath = directory.filePath("config"); QString error;
         { auto config = AppConfig::defaults(); config.libraryPath = directory.filePath("clips"); QVERIFY(ConfigStore(configPath).save(config, error)); }
         MainWindow window(configPath); window.setAttribute(Qt::WA_DontShowOnScreen); window.show(); window.setPage(MainWindow::Settings);
-        auto* settings = window.findChild<SettingsPage*>(); settings->showTab(0); QCoreApplication::processEvents();
+        auto* settings = window.findChild<SettingsPage*>(); settings->showTab(3); QCoreApplication::processEvents();
         auto* key = window.findChild<QKeySequenceEdit*>("screenshot-hotkey"); QVERIFY(key); QCOMPARE(key->keySequence(), QKeySequence(QStringLiteral("Ctrl+Alt+F11")));
         QVERIFY(window.findChild<QPushButton*>("screenshot-hotkey-change")->isVisible());
+        auto* region = window.findChild<QKeySequenceEdit*>("region-hotkey"); QVERIFY(region);
+        QCOMPARE(region->keySequence(),QKeySequence(Qt::Key_Print));
+        region->setKeySequence(QKeySequence(QStringLiteral("Ctrl+Shift+Z")));
+        settings->regionAvailability("Impr. écran est indisponible.");
+        QVERIFY(window.findChild<QLabel*>("region-warning")->isVisible());
+        settings->regionAvailability({});
+        QVERIFY(window.findChild<QLabel*>("region-warning")->isHidden());
         key->setKeySequence(QKeySequence(QStringLiteral("Ctrl+Shift+S")));
         settings->showTab(2); QCoreApplication::processEvents();
-        auto* sound = window.findChild<QComboBox*>("screenshot-sound-choice"); QVERIFY(sound && sound->isVisible()); QCOMPARE(sound->currentData().toString(), QString("shutter"));
+        auto* sound = window.findChild<QComboBox*>("screenshot-sound-choice"); QVERIFY(sound && sound->isVisible()); QCOMPARE(sound->currentData().toString(), QString("Capture"));
         sound->setCurrentIndex(sound->findData("coin")); window.findChild<QSlider*>("screenshot-sound-volume")->setValue(70);
         window.findChild<QPushButton*>("settings-save")->click();
         AppConfig stored; QVERIFY(ConfigStore(configPath).load(stored, error));
+        QCOMPARE(stored.regionHotkey,QString("Ctrl+Shift+Z"));
         QCOMPARE(stored.screenshotHotkey, QString("Ctrl+Shift+S")); QCOMPARE(stored.screenshotSoundId, QString("coin")); QCOMPARE(stored.screenshotSoundVolume, 70);
         // A shortcut can also be left out altogether: nothing is bound, the keycaps say so.
-        settings->showTab(0); QCoreApplication::processEvents(); auto* clear = window.findChild<QPushButton*>("screenshot-hotkey-clear"); QVERIFY(clear && clear->isVisible());
+        settings->showTab(3); QCoreApplication::processEvents(); auto* clear = window.findChild<QPushButton*>("screenshot-hotkey-clear"); QVERIFY(clear && clear->isVisible());
         clear->click(); QVERIFY(key->keySequence().isEmpty()); QVERIFY(!clear->isVisible()); window.findChild<QPushButton*>("settings-save")->click();
         QVERIFY(ConfigStore(configPath).load(stored, error)); QVERIFY(stored.screenshotHotkey.isEmpty());
         window.findChild<QPushButton*>("replay-hotkey-clear")->click(); window.findChild<QPushButton*>("settings-save")->click();
@@ -1395,40 +2452,44 @@ private slots:
         // The journal built into the program: newest first, the version in use among them, every version readable.
         const auto releases = bundledChangelog(); QVERIFY(releases.size() >= 4); QCOMPARE(releases.first().version, QStringLiteral(CLIPSAPP_VERSION)); QCOMPARE(releases.last().version, QStringLiteral("0.8.0"));
         for (const auto& release : releases) QVERIFY2(!parseReleaseNotes(release.notes).isEmpty(), qPrintable(release.version));
-        // A new feature ends on where it is found: the place is given apart, shown under it.
-        const auto features = parseReleaseNotes(releases.first().notes).first(); QCOMPARE(features.title, QStringLiteral("Nouveautés"));
-        for (const auto& item : features.items) { QVERIFY2(item.where.startsWith(QStringLiteral("Réglages → ")) || item.where.startsWith(QStringLiteral("Barre latérale → ")), qPrintable(item.lead + QStringLiteral(" | where=") + item.where + QStringLiteral(" | text=") + item.text)); QVERIFY(!item.text.contains(QStringLiteral(" → "))); }
-        QCOMPARE(features.items[0].lead, QStringLiteral("Compresseur")); QCOMPARE(features.items[0].where, QStringLiteral("Barre latérale → Compresseur"));
-        QCOMPARE(features.items.size(), 2); QCOMPARE(features.items[1].lead, QStringLiteral("Réglages de capture repensés")); QCOMPARE(features.items[1].where, QStringLiteral("Réglages → Capture → Qualité"));
+        // V1 uses short headlines and full sentences. Older releases end with a navigation hint.
+        const auto v1=parseReleaseNotes(releases.first().notes);
+        QCOMPARE(v1.size(),3);
+        QCOMPARE(v1[0].title,QStringLiteral("Nouveautés")); QCOMPARE(v1[0].items.size(),12);
+        QCOMPARE(v1[1].title,QStringLiteral("Améliorations")); QCOMPARE(v1[1].items.size(),14);
+        QCOMPARE(v1[2].title,QStringLiteral("Corrections")); QCOMPARE(v1[2].items.size(),10);
+        for (const auto& group:v1) {
+            for (const auto& line:group.items) {
+                QVERIFY(!line.lead.isEmpty()); QVERIFY(!line.text.isEmpty());
+                QVERIFY(!line.text.contains("**")); QVERIFY(!line.text.startsWith(QStringLiteral("—")));
+            }
+        }
+        QCOMPARE(v1[0].items[0].lead,QStringLiteral("Une nouvelle bibliothèque"));
+        QVERIFY(v1[0].items[8].text.contains(QStringLiteral("GoFile")));
+        QVERIFY(v1[0].items[8].text.contains(QStringLiteral("Catbox")));
+        const auto previous=parseReleaseNotes(releases.at(1).notes).first();
+        QCOMPARE(releases.at(1).version,QStringLiteral("0.8.5"));
+        QCOMPARE(previous.items.first().where,QStringLiteral("Barre latérale → Compresseur"));
+        QVERIFY(!previous.items.first().text.contains(QStringLiteral(" → ")));
         QCOMPARE(changelogReleases(sample).size(), 1); QCOMPARE(changelogReleases(sample).first().version, QStringLiteral("0.8.3"));
-        const auto composite = [&](QWidget* dialog) { QImage shot = window.grab().toImage(); QPainter painter(&shot); painter.drawPixmap(dialog->mapToGlobal(QPoint()) - window.mapToGlobal(QPoint()), dialog->grab()); return shot; };
-        const auto hasText = [](QWidget* widget, const QString& text) { for (auto* found : widget->findChildren<QLabel*>()) if (found->text() == text) return true; return false; };
-
-        // After an update: the notes of the version installed, alone, once the window is on screen.
-        bool after = false;
-        QTimer::singleShot(1400, &window, [&] {
-            auto* dialog = static_cast<WhatsNewDialog*>(window.findChild<QDialog*>("whats-new")); if (!dialog) return;
-            after = dialog->isVisible() && !dialog->findChild<QComboBox*>("whats-new-versions") && hasText(dialog, QStringLiteral("Quoi de neuf dans Clipsapp %1").arg(CLIPSAPP_VERSION))
-                && hasText(dialog, QStringLiteral("Mise à jour installée, à la place de la version 0.8.2.")) && dialog->height() < window.height() && dialog->findChild<QWidget*>("whats-new-notes");
-            after = after && composite(dialog).save(previewPath("whats-new.png"));
-            auto* scroll = dialog->findChild<QScrollArea*>("whats-new-scroll"); scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum()); QTest::qWait(50);
-            after = after && composite(dialog).save(previewPath("whats-new-end.png"));
-            dialog->findChild<QPushButton*>("whats-new-close")->click();
-        });
-        window.announceUpdated(QStringLiteral("0.8.2")); QTRY_VERIFY_WITH_TIMEOUT(after, 5000);
-
-        // The version in the side bar opens the journal on the version in use; the others are a choice away, in a card that keeps its height.
-        bool journal = false;
-        QTimer::singleShot(300, &window, [&] {
-            auto* dialog = static_cast<WhatsNewDialog*>(window.findChild<QDialog*>("whats-new")); if (!dialog) return;
-            auto* versions = dialog->findChild<QComboBox*>("whats-new-versions"); if (!versions) return;
-            const bool opened = versions->count() == releases.size() && versions->currentIndex() == 0 && versions->itemText(0).endsWith(QStringLiteral("installée")) && dialog->shown() == 0 && hasText(dialog, QStringLiteral("C'est la version que vous utilisez."));
-            const int height = dialog->height(); versions->setCurrentIndex(int(releases.size()) - 1); QTest::qWait(50);
-            journal = opened && dialog->shown() == releases.size() - 1 && hasText(dialog, QStringLiteral("Quoi de neuf dans Clipsapp 0.8.0")) && hasText(dialog, QStringLiteral("Une version précédente. Vous utilisez la %1.").arg(CLIPSAPP_VERSION)) && dialog->height() == height;
-            versions->setCurrentIndex(1); QTest::qWait(50); journal = journal && composite(dialog).save(previewPath("whats-new-journal.png"));
-            dialog->findChild<QPushButton*>("whats-new-close")->click();
-        });
-        auto* version = window.findChild<QPushButton*>("app-version"); QCOMPARE(version->text(), QStringLiteral("Version %1").arg(CLIPSAPP_VERSION)); version->click(); QVERIFY(journal);
+        auto* journal=window.findChild<JournalPage*>("whats-new");QVERIFY(journal);
+        window.announceUpdated(QStringLiteral("0.8.2"));QTRY_VERIFY_WITH_TIMEOUT(journal->isVisible(),5000);
+        QTest::qWait(400);QCOMPARE(journal->shown(),0);
+        QVERIFY(journal->width()>=window.width()-100);
+        QVERIFY(!window.findChild<QDialog*>("whats-new"));
+        QVERIFY(window.grab().save(previewPath("whats-new.png")));
+        auto* next=journal->findChild<QPushButton*>("notes-tab-0");QVERIFY(next);
+        next->click();QTest::qWait(60);
+        QVERIFY(window.grab().save(previewPath("whats-new-end.png")));
+        journal->findChild<QPushButton*>("whats-new-close")->click();
+        QVERIFY(!journal->isVisible());
+        auto* version=window.findChild<QPushButton*>("app-version");
+        QVERIFY(version->text().contains(QStringLiteral(CLIPSAPP_VERSION)));version->click();
+        QTRY_VERIFY(journal->isVisible());QCOMPARE(journal->shown(),0);
+        journal->findChild<QPushButton*>("release-0.8.0")->click();QCOMPARE(journal->shown(),releases.size()-1);
+        journal->findChild<QPushButton*>("release-0.8.5")->click();QCOMPARE(journal->shown(),1);
+        QTest::qWait(400);QVERIFY(window.grab().save(previewPath("whats-new-journal.png")));
+        journal->findChild<QPushButton*>("journal-action")->click();QVERIFY(!journal->isVisible());
         window.close();
     }
     void screenshotsAreSeenFullScreenOneAfterTheOtherWithTheArrows() {
@@ -1436,8 +2497,10 @@ private slots:
         for (const auto& [name, color] : std::initializer_list<std::pair<const char*, QColor>>{{"un.png", Qt::red}, {"deux.png", Qt::green}, {"trois.png", Qt::blue}}) {
             QImage picture(320, 180, QImage::Format_RGB32); picture.fill(color); const auto path = directory.filePath(name); QVERIFY(picture.save(path)); paths.append(path);
         }
-        QWidget owner; ImageViewer viewer(&owner); viewer.setAttribute(Qt::WA_DontShowOnScreen); viewer.resize(800, 500); QSignalSpy closed(&viewer, &ImageViewer::closed);
+        QWidget owner; owner.setAttribute(Qt::WA_DontShowOnScreen); owner.resize(800, 500); owner.show(); ImageViewer viewer(&owner); QSignalSpy closed(&viewer, &ImageViewer::closed);
         viewer.open(paths, 0); QCOMPARE(viewer.currentPath(), paths[0]); QCOMPARE(viewer.image().pixelColor(10, 10), QColor(Qt::red));
+        // Inside the window it belongs to, covering it: no second window to share.
+        QVERIFY(!viewer.isWindow()); QCOMPARE(viewer.window(), &owner); QCOMPARE(viewer.geometry(), owner.rect());
         QVERIFY(!viewer.findChild<QPushButton*>("image-viewer-previous")->isEnabled()); QVERIFY(viewer.findChild<QPushButton*>("image-viewer-next")->isEnabled());
         QTest::keyClick(&viewer, Qt::Key_Right); QCOMPARE(viewer.index(), 1); QCOMPARE(viewer.image().pixelColor(10, 10), QColor(Qt::green));
         QTest::keyClick(&viewer, Qt::Key_Right); QTest::keyClick(&viewer, Qt::Key_Right); QCOMPARE(viewer.index(), 2);
@@ -1503,17 +2566,17 @@ private slots:
         QCOMPARE(different.size(), sounds.size());
         QCOMPARE(clipSavedSoundWave("inconnu", 50), clipSavedSoundWave("duo", 50));
     }
-    void settingsKeepTheClipsFolderWithTheCaptureAndLetTheSoundBeChosen() {
+    void settingsKeepTheClipsFolderUnderSystemAndLetTheSoundBeChosen() {
         QTemporaryDir directory; const auto configPath = directory.filePath("config"); QString error;
         { auto config = AppConfig::defaults(); config.libraryPath = directory.filePath("clips"); QVERIFY(ConfigStore(configPath).save(config, error)); }
         MainWindow window(configPath); window.setAttribute(Qt::WA_DontShowOnScreen); window.show(); window.setPage(MainWindow::Settings);
         auto* tabs = window.findChild<QStackedWidget*>(); QVERIFY(tabs);
         const auto inTab = [&window](const char* name, int tab) { auto* widget = window.findChild<QWidget*>(name); auto* settings = window.findChild<SettingsPage*>(); settings->showTab(tab); QCoreApplication::processEvents(); return widget && widget->isVisible(); };
-        // The folder of the clips is set with the capture; the third tab is the general one.
-        QVERIFY(inTab("libraryPath", 0)); QVERIFY(!inTab("libraryPath", 2)); QCOMPARE(window.findChild<QPushButton*>("settings-tab-2")->text(), QStringLiteral("Général"));
+        // The local folder lives under System, sounds under Appearance.
+        QVERIFY(inTab("libraryPath", 4)); QVERIFY(!inTab("libraryPath", 2)); QCOMPARE(window.findChild<QPushButton*>("settings-tab-2")->text(), QStringLiteral("Apparence"));
         // Each choice of a setting reads on its own line, its name in bold.
         const auto effort = window.findChild<QComboBox*>("effort")->toolTip(); QVERIFY(effort.contains("<b>Rapide</b>")); QVERIFY(effort.contains("<b>Soigné</b>"));
-        QVERIFY(window.findChild<QComboBox*>("rate-control")->toolTip().contains("<b>Qualité constante</b>"));
+        QVERIFY(window.findChild<QComboBox*>("rate-control")->toolTip().contains("<b>Qualité&nbsp;constante</b>"));
         QVERIFY(!window.findChild<QWidget*>("fps")->toolTip().contains("<b>"));
         QToolTip::showText(QPoint(200, 200), effort); QWidget* tip = nullptr;
         QTRY_VERIFY_WITH_TIMEOUT((tip = [] { for (auto* widget : QApplication::topLevelWidgets()) if (widget->inherits("QTipLabel") && widget->isVisible()) return widget; return static_cast<QWidget*>(nullptr); }()), 2000);

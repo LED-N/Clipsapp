@@ -1,3 +1,4 @@
+#include <QFile>
 #include "clip_feedback.h"
 #include <QApplication>
 #include <QtEndian>
@@ -55,22 +56,63 @@ Samples render(const QString& id) {
 }
 QList<SavedSound> clipSavedSounds() {
     return {{"duo", QStringLiteral("Deux notes")}, {"chime", QStringLiteral("Carillon")}, {"coin", QStringLiteral("Pièce")}, {"drop", QStringLiteral("Goutte")},
-            {"bubble", QStringLiteral("Bulle")}, {"shutter", QStringLiteral("Déclencheur photo")}, {"beep", QStringLiteral("Bip")}};
+            {"bubble", QStringLiteral("Bulle")}, {"shutter", QStringLiteral("Déclencheur photo")}, {"beep", QStringLiteral("Bip")}, {"Clip","Perle"}, {"Capture",QStringLiteral("Déclic")}, {"Debut","Envol"}, {"Fin","Repos"}, {"Nacre","Nacre"}, {"Feutre",QStringLiteral("Feutré")}, {"Lueur","Lueur"}, {"Brume","Brume"}};
 }
 QByteArray clipSavedSoundWave(const QString& id, int volume, int times) {
-    bool known = false; for (const auto& sound : clipSavedSounds()) known |= sound.id == id;
-    const auto once = render(known ? id : clipSavedSounds().first().id); auto samples = once;
-    for (int again = 1; again < std::clamp(times, 1, 3); ++again) { const auto gap = silence(0.07); samples.insert(samples.end(), gap.begin(), gap.end()); samples.insert(samples.end(), once.begin(), once.end()); }
+    // The logo signature uses the same output path and gain as the cues.
+    // Keep it outside the notification catalogue.
+    bool known = id=="Signature";
+    for (const auto& sound : clipSavedSounds()) known |= sound.id == id;
+    Samples samples;
+    int channels = 1, outputRate = rate;
+    if (known) {
+        QFile resource(":/sounds/" + id + ".wav");
+        if (resource.exists() && resource.open(QIODevice::ReadOnly)) {
+            const auto wav = resource.readAll();
+            // The embedded 48 kHz stereo cues may have a LIST chunk before the PCM block.
+            const int start = int(wav.indexOf("data")) + 8;
+            const int frames = (int(wav.size()) - start) / 4;
+            if (start >= 8 && frames > 1 && id == "Signature") {
+                // Preserve the logo mix at its native rate. A shared gain keeps the stereo balance.
+                outputRate = 48000;
+                channels = 2;
+                samples.reserve(size_t(frames) * channels);
+                for (int i = 0; i < frames * channels; ++i)
+                    samples.push_back(qFromLittleEndian<qint16>(wav.constData() + start + i * 2) / 32768.0);
+            } else if (start >= 8 && frames > 1) {
+                auto sample = [&](int n) {
+                    const char* p = wav.constData() + start + n * 4;
+                    return (qFromLittleEndian<qint16>(p) + qFromLittleEndian<qint16>(p + 2)) / 65536.0;
+                };
+                for (int i = 0; ; ++i) {
+                    const double x = i * (48000. / rate);
+                    if (int(x) + 1 >= frames) break;
+                    samples.push_back(sample(int(x)) * (1 - (x - int(x))) + sample(int(x)+1) * (x - int(x)));
+                }
+            }
+        }
+    }
+    if (samples.empty()) samples = render(known ? id : clipSavedSounds().first().id);
+    if (times > 1) {
+        const auto once = samples;
+        const int gap = int(0.07 * outputRate) * channels;
+        for (int again = 1; again < std::min(times, 3); ++again) {
+            samples.insert(samples.end(), gap, 0.0);
+            samples.insert(samples.end(), once.begin(), once.end());
+        }
+    }
     // Every sound reaches the same peak; the ear hears the square of the setting as an even step.
     double peak = 0; for (const double sample : samples) peak = std::max(peak, std::abs(sample));
     const double level = std::clamp(volume, 0, 100) / 100.0, gain = peak > 0 ? 0.513 * level * level * 32767 / peak : 0;
-    const int frames = int(samples.size());
-    QByteArray wave(44 + frames * 2, 0); auto* data = reinterpret_cast<uchar*>(wave.data());
+    const int sampleCount = int(samples.size()), frameBytes = 2 * channels;
+    QByteArray wave(44 + sampleCount * 2, 0); auto* data = reinterpret_cast<uchar*>(wave.data());
     std::memcpy(data, "RIFF", 4); qToLittleEndian<quint32>(wave.size() - 8, data + 4); std::memcpy(data + 8, "WAVEfmt ", 8);
-    qToLittleEndian<quint32>(16, data + 16); qToLittleEndian<quint16>(1, data + 20); qToLittleEndian<quint16>(1, data + 22);
-    qToLittleEndian<quint32>(rate, data + 24); qToLittleEndian<quint32>(rate * 2, data + 28); qToLittleEndian<quint16>(2, data + 32); qToLittleEndian<quint16>(16, data + 34);
-    std::memcpy(data + 36, "data", 4); qToLittleEndian<quint32>(quint32(frames * 2), data + 40);
-    for (int frame = 0; frame < frames; ++frame) qToLittleEndian<qint16>(qint16(std::lround(std::clamp(samples[size_t(frame)] * gain, -32767.0, 32767.0))), data + 44 + frame * 2);
+    qToLittleEndian<quint32>(16, data + 16); qToLittleEndian<quint16>(1, data + 20); qToLittleEndian<quint16>(channels, data + 22);
+    qToLittleEndian<quint32>(outputRate, data + 24); qToLittleEndian<quint32>(outputRate * frameBytes, data + 28);
+    qToLittleEndian<quint16>(frameBytes, data + 32); qToLittleEndian<quint16>(16, data + 34);
+    std::memcpy(data + 36, "data", 4); qToLittleEndian<quint32>(quint32(sampleCount * 2), data + 40);
+    for (int i = 0; i < sampleCount; ++i)
+        qToLittleEndian<qint16>(qint16(std::lround(std::clamp(samples[size_t(i)] * gain, -32767.0, 32767.0))), data + 44 + i * 2);
     return wave;
 }
 void playClipSavedSound(const QString& id, int volume, int times) {

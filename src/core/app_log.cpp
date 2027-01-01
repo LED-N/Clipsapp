@@ -1,4 +1,5 @@
 #include "app_log.h"
+#include "core/i18n.h"
 #include <QDateTime>
 #include <QDir>
 #include <QMutexLocker>
@@ -33,6 +34,10 @@ LogFile::LogFile(QString directory, qint64 maxBytes) : m_directory(std::move(dir
 QString LogFile::currentPath() const { return QDir(m_directory).filePath(QStringLiteral("clipsapp.log")); }
 QString LogFile::previousPath() const { return QDir(m_directory).filePath(QStringLiteral("clipsapp.1.log")); }
 void LogFile::write(const QString& level, const QString& message) {
+    if (level == "WARN") {
+        ++m_warnings;
+        if (message.startsWith("Audio :") || message.startsWith("Audio:")) ++m_audioWarnings;
+    } else if (level == "ERROR" || level == "FATAL") ++m_errors;
     QMutexLocker lock(&m_mutex);
     const auto key = level + ' ' + message;
     if (key == m_lastMessage) { ++m_repeats; return; }
@@ -43,7 +48,7 @@ void LogFile::write(const QString& level, const QString& message) {
 void LogFile::flushRepeats() {
     if (!m_repeats) return;
     const int repeats = std::exchange(m_repeats, 0);
-    append(QStringLiteral("%1  %2  (message précédent répété %3 fois)").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz")), QStringLiteral("     ")).arg(repeats));
+    append(trText("%1  %2  (message précédent répété %3 fois)").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz")), QStringLiteral("     ")).arg(repeats));
 }
 void LogFile::append(const QString& line) {
     const auto bytes = line.toUtf8() + '\n';

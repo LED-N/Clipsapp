@@ -1,3 +1,6 @@
+#include <QMenu>
+#include <QInputDialog>
+#include <QShortcut>
 #include "theme_editor.h"
 #include "widgets.h"
 #include <QApplication>
@@ -134,7 +137,7 @@ private:
 class PresetTile final : public QPushButton {
 public:
     PresetTile(const ThemePreset& preset, QWidget* parent = nullptr) : QPushButton(parent), m_preset(preset) {
-        setCheckable(true); setCursor(Qt::PointingHandCursor); setFixedSize(124, 70); setObjectName(QStringLiteral("theme-preset-") + preset.id); setAccessibleName(preset.name); setToolTip(preset.name);
+        setCheckable(true); setCursor(Qt::PointingHandCursor); setFixedSize(124, 91); setObjectName(QStringLiteral("theme-preset-") + preset.id); setAccessibleName(preset.name); setToolTip(preset.name);
     }
     const ThemePreset& preset() const { return m_preset; }
 protected:
@@ -142,10 +145,31 @@ protected:
         QPainter painter(this); painter.setRenderHint(QPainter::Antialiasing); const auto& colors = m_preset.colors; const QRectF box = QRectF(rect()).adjusted(1, 1, -1, -1);
         QLinearGradient ground(box.topLeft(), box.bottomRight()); ground.setColorAt(0, colors.background); ground.setColorAt(1, colors.windowGradient ? colors.windowEnd : colors.background);
         painter.setPen(QPen(isChecked() ? tk::accent : underMouse() ? tk::lineHover : tk::line, isChecked() ? 2 : 1)); painter.setBrush(ground); painter.drawRoundedRect(box, 8, 8);
-        QLinearGradient accent(QPointF(12, 0), QPointF(52, 0)); accent.setColorAt(0, colors.accent); accent.setColorAt(1, colors.accentGradient ? colors.accentEnd : colors.accent);
-        painter.setPen(Qt::NoPen); painter.setBrush(accent); painter.drawRoundedRect(QRectF(12, 14, 40, 10), 5, 5);
-        painter.setBrush(tk::mix(colors.background, colors.text, 0.12)); painter.drawRoundedRect(QRectF(58, 14, 30, 10), 5, 5);
-        painter.setFont(uiFont(12, QFont::DemiBold)); painter.setPen(colors.text); painter.drawText(QRectF(12, 34, width() - 20, 24), Qt::AlignVCenter | Qt::AlignLeft, m_preset.name);
+        const auto raised=tk::mix(colors.background,colors.text,.115);
+        const auto field=tk::mix(colors.background,colors.text,.055);
+        const auto faded=tk::mix(colors.background,colors.text,.30);
+        auto block=[&](QRectF area,QBrush brush,int radius=3) {
+            painter.setBrush(brush);painter.setPen(Qt::NoPen);painter.drawRoundedRect(area,radius,radius);
+        };
+        QRadialGradient light(90,14,92);
+        auto tint=colors.accent;tint.setAlpha(63);light.setColorAt(0,tint);
+        tint.setAlpha(0);light.setColorAt(1,tint);block(box.adjusted(2,2,-2,-2),light,6);
+        block({10,11,104,48},colors.background,5);
+        block({16,16,6,6},colors.accent);block({27,17,50,4},raised,2);
+        block({16,27,22,26},field);block({17,30,20,5},raised,2);
+        QLinearGradient accent(43,0,74,0);accent.setColorAt(0,colors.accent);
+        accent.setColorAt(1,colors.accentGradient?colors.accentEnd:colors.accent);
+        block({43,29,30,12},accent);block({77,29,30,12},raised);
+        block({43,46,19,3},faded,1);block({77,46,19,3},faded,1);
+        painter.setFont(uiFont(12,QFont::DemiBold));painter.setPen(colors.text);
+        painter.drawText(QRectF(11,60,width()-35,24),Qt::AlignVCenter|Qt::AlignLeft,m_preset.name);
+        painter.setPen(QPen(isChecked()?colors.accent:faded,1.3));
+        painter.setBrush(isChecked()?colors.accent:Qt::transparent);
+        painter.drawEllipse(QPointF(width()-17,72),6,6);
+        if(isChecked()){
+            painter.setPen(QPen(colors.background,1.6,Qt::SolidLine,Qt::RoundCap));
+            painter.drawLine(width()-20,72,width()-18,74);painter.drawLine(width()-18,74,width()-14,70);
+        }
     }
 private:
     ThemePreset m_preset;
@@ -160,6 +184,36 @@ ThemeEditor::ThemeEditor(QWidget* parent) : QWidget(parent) {
         connect(tile, &QPushButton::clicked, this, [this, tile] { edit([tile](ThemeColors& colors) { colors = tile->preset().colors; }); });
     }
     presets->addStretch(); layout->addLayout(presets);
+    layout->addWidget(label(QStringLiteral("Mes thèmes"),"lbl"));
+    auto* saved=new QHBoxLayout;layout->addLayout(saved);
+    for(int i=0;i<4;++i){
+        auto* b=new Button("plus",QString(),Button::Secondary);m_saved<<b;saved->addWidget(b);
+        b->setObjectName("saved-theme-"+QString::number(i));b->setFixedSize(93,39);b->setPadding(6);b->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(b,&QPushButton::clicked,this,[this,i] {
+            ThemeColors colors;
+            if(readThemeCode(m_codes.value(i),colors))edit([colors](ThemeColors& c){c=colors;});
+            else {m_codes[i]=themeCode(m_colors);setSlots(m_codes);emit slotsChanged(m_codes);}
+        });
+        connect(b,&QPushButton::customContextMenuRequested,this,[this,i,b](QPoint p){
+            QMenu menu;auto* rename=menu.addAction(QStringLiteral("Renommer…"));
+            rename->setEnabled(!m_codes[i].isEmpty());
+            auto* replace=menu.addAction(QStringLiteral("Enregistrer le thème actuel ici"));
+            auto* remove=menu.addAction("Vider cet emplacement");auto* chosen=menu.exec(b->mapToGlobal(p));
+            if(!chosen)return;
+            auto name=m_codes[i].section('|',1);
+            auto code=m_codes[i].section('|',0,0);
+            if(chosen==rename){
+                bool ok=false;
+                name=QInputDialog::getText(this,"Renommer le thème","Nom du thème",QLineEdit::Normal,b->text(),&ok)
+                    .simplified().remove('|').left(14);
+                if(!ok||name.isEmpty())return;
+            }
+            if(chosen==replace)code=themeCode(m_colors);
+            m_codes[i]=chosen==remove?QString():code+(name.isEmpty()?QString():"|"+name);
+            setSlots(m_codes);emit slotsChanged(m_codes);
+        });
+    }
+    saved->addStretch();setSlots({});
 
     layout->addWidget(label(QStringLiteral("Personnaliser"), "lbl"));
     auto* grid = new QGridLayout; grid->setHorizontalSpacing(14); grid->setVerticalSpacing(10); grid->setColumnStretch(3, 1);
@@ -175,18 +229,21 @@ ThemeEditor::ThemeEditor(QWidget* parent) : QWidget(parent) {
     m_accentEnd = swatch(QStringLiteral("Seconde couleur principale"), "theme-accent-end", [](ThemeColors& colors, const QColor& color) { colors.accentEnd = color; });
     m_windowGradient = new Toggle(QStringLiteral("Dégradé du fond")); m_windowGradient->setObjectName("theme-window-gradient");
     m_accentGradient = new Toggle(QStringLiteral("Dégradé des boutons")); m_accentGradient->setObjectName("theme-accent-gradient");
-    m_angle = new ChoiceBox; m_angle->setObjectName("theme-angle"); m_angle->setFixedWidth(190);
+    m_angle = new ChoiceBox; m_angle->setObjectName("theme-angle"); m_angle->setFixedWidth(142);
     for (const auto& [text, angle] : std::initializer_list<std::pair<const char*, int>>{{"→  Vers la droite", 0}, {"↘  Vers le bas à droite", 45}, {"↓  Vers le bas", 90}, {"↙  Vers le bas à gauche", 135}, {"←  Vers la gauche", 180}, {"↖  Vers le haut à gauche", 225}, {"↑  Vers le haut", 270}, {"↗  Vers le haut à droite", 315}})
         m_angle->addItem(QString::fromUtf8(text), angle);
-    const auto row = [grid](int line, const QString& title, QWidget* first, QWidget* second = nullptr, QWidget* third = nullptr) {
-        grid->addWidget(label(title), line, 0); grid->addWidget(first, line, 1);
-        if (second) grid->addWidget(second, line, 2);
-        if (third) grid->addWidget(third, line, 3, Qt::AlignLeft);
+    const auto colorColumn=[grid](int column,QString name,QWidget* swatch){
+        grid->addWidget(label(name,"lbl"),0,column);
+        grid->addWidget(swatch,1,column);
+        grid->setColumnStretch(column,1);
     };
-    row(0, QStringLiteral("Fond"), m_background, m_windowGradient, m_windowEnd);
-    row(1, QStringLiteral("Direction du dégradé"), m_angle);
-    row(2, QStringLiteral("Couleur principale"), m_accent, m_accentGradient, m_accentEnd);
-    row(3, QStringLiteral("Texte"), m_text);
+    colorColumn(0,"Fond",m_background);
+    colorColumn(1,"Accent",m_accent);
+    colorColumn(2,"Texte",m_text);
+    grid->setColumnStretch(3,0);
+    grid->addWidget(m_windowGradient,2,0,1,2);grid->addWidget(m_windowEnd,2,2);
+    grid->addWidget(m_accentGradient,3,0,1,2);grid->addWidget(m_accentEnd,3,2);
+    grid->addWidget(label("Direction"),4,0);grid->addWidget(m_angle,4,1,1,2,Qt::AlignLeft);
     layout->addLayout(grid);
     m_darkNote = label(QStringLiteral("Les fonds clairs ne sont pas encore proposés : un fond trop clair est assombri, un texte trop sombre éclairci, pour que tout reste lisible."), "hint", true);
     layout->addWidget(m_darkNote);
@@ -196,23 +253,42 @@ ThemeEditor::ThemeEditor(QWidget* parent) : QWidget(parent) {
 
     // A theme travels as one line of text: copied here, pasted by a friend in his own Clipsapp.
     auto* actions = new QHBoxLayout; actions->setSpacing(8);
-    auto* copy = new Button(QStringLiteral("copy"), QStringLiteral("Copier le thème"), Button::Secondary, Button::Small); copy->setObjectName("theme-copy");
-    auto* paste = new Button(QStringLiteral("plus"), QStringLiteral("Coller un thème"), Button::Secondary, Button::Small); paste->setObjectName("theme-paste");
-    auto* reset = new Button(QStringLiteral("undo"), QStringLiteral("Revenir au thème Clipsapp"), Button::Ghost, Button::Small); reset->setObjectName("theme-reset");
-    actions->addWidget(copy); actions->addWidget(paste); actions->addStretch(); actions->addWidget(reset); layout->addLayout(actions);
-    layout->addWidget(label(QStringLiteral("« Copier le thème » met un code dans le presse-papiers, à envoyer à un ami : dans son Clipsapp, « Coller un thème » le reprend tel quel."), "hint", true));
+    auto* copy = new Button(QStringLiteral("copy"), QStringLiteral("Copier"), Button::Secondary, Button::Small); copy->setObjectName("theme-copy");
+    auto* paste = new Button(QStringLiteral("plus"), QStringLiteral("Importer"), Button::Secondary, Button::Small); paste->setObjectName("theme-paste");
+    auto* reset = new Button(QStringLiteral("undo"), QStringLiteral("Rétablir"), Button::Ghost, Button::Small); reset->setObjectName("theme-reset");
+    auto* store=new Button("save","Enregistrer",Button::Primary,Button::Small);
+    store->setToolTip("Enregistrer ce thème dans le premier emplacement libre");
+    connect(store,&QPushButton::clicked,this,[this]{
+        const int next=m_codes.indexOf(QString());
+        if(next<0){emit notice("Quatre thèmes enregistrés","Faites un clic droit sur le thème à remplacer.");return;}
+        m_codes[next]=themeCode(m_colors);setSlots(m_codes);emit slotsChanged(m_codes);
+    });
+    actions->addWidget(copy); actions->addWidget(paste); actions->addWidget(store); actions->addStretch(); actions->addWidget(reset); layout->addLayout(actions);
+    layout->addWidget(label(QStringLiteral("Copiez le code pour le partager. Pour remplacer un thème enregistré, faites un clic droit sur son emplacement."), "hint", true));
     connect(copy, &QPushButton::clicked, this, [this] {
         QApplication::clipboard()->setText(themeCode(m_colors));
-        emit notice(QStringLiteral("Thème copié"), QStringLiteral("Collez le code à un ami : « Coller un thème » le reprend dans son Clipsapp."));
+        emit notice(QStringLiteral("Thème copié"), QStringLiteral("Partagez le code. Votre ami pourra le copier puis cliquer sur « Importer » dans Apparence."));
     });
     connect(paste, &QPushButton::clicked, this, [this] {
         ThemeColors read;
-        if (!readThemeCode(QApplication::clipboard()->text(), read)) { emit notice(QStringLiteral("Aucun thème à coller"), QStringLiteral("Copiez d'abord un code de thème, qui commence par « clipsapp-theme- »."));  return; }
+        if (!readThemeCode(QApplication::clipboard()->text(), read)) { emit notice(QStringLiteral("Aucun thème à coller"), QStringLiteral("Copiez un code « clipsapp-theme- » ou « CLIPS1- » puis cliquez sur Importer."));  return; }
         edit([&read](ThemeColors& colors) { colors = read; });
         emit notice(QStringLiteral("Thème collé"), QStringLiteral("Enregistrez les réglages pour le garder."));
     });
     connect(reset, &QPushButton::clicked, this, [this] { edit([](ThemeColors& colors) { colors = ThemeColors{}; }); });
     display(m_colors);
+}
+void ThemeEditor::setSlots(QStringList codes) {
+    m_codes=codes.mid(0,4);while(m_codes.size()<4)m_codes.append(QString());
+    for(int i=0;i<m_saved.size();++i) {
+        auto* b=static_cast<Button*>(m_saved[i]);ThemeColors t;
+        const bool full=readThemeCode(m_codes.value(i),t);
+        const auto name=m_codes[i].section('|',1);
+        b->setText(full?(name.isEmpty()?QStringLiteral("Thème %1").arg(i+1):name):QString());
+        b->setIconName(full?"":"plus");
+        b->setTextColor(full?t.accent:tk::text2);
+        b->setToolTip(full?QStringLiteral("Appliquer · Clic droit pour renommer, remplacer ou retirer"):QStringLiteral("Enregistrer le thème actuel"));
+    }
 }
 void ThemeEditor::setTheme(const ThemeColors& colors) { m_colors = colors; display(colors); }
 void ThemeEditor::edit(const std::function<void(ThemeColors&)>& change) {

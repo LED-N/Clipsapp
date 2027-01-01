@@ -142,6 +142,10 @@ void OnboardingPage::setCatalog(const SourceCatalog& catalog) {
     m_screens->addWidget(window); m_targets.append(window); connect(window, &QPushButton::clicked, this, [this] { m_windows->show(); m_windows->showPopup(); refresh(); });
     refresh();
 }
+void OnboardingPage::proposeMainScreen() {
+    if (!profile().video.targetId.isEmpty()) return;
+    for (auto* tile : m_targets) if (tile->property("targetLabel").toString().endsWith(QStringLiteral("principal"))) { tile->click(); return; }
+}
 void OnboardingPage::refresh() {
     const auto& p = profile(); const auto keys = QKeySequence::fromString(p.replay.hotkey, QKeySequence::PortableText);
     m_progress->setText(m_step < steps ? QStringLiteral("ÉTAPE %1 SUR %2").arg(m_step + 1).arg(steps) : QStringLiteral("TOUT EST PRÊT"));
@@ -156,7 +160,7 @@ void OnboardingPage::refresh() {
     int preset = -1; for (int index = 0; index < int(std::size(qualityPresets)); ++index) if (p.video.preset == QLatin1String(qualityPresets[index].key)) preset = index;
     const QString quality = QStringLiteral("%1p · %2 FPS · %3").arg(p.video.height).arg(p.video.fps).arg(preset >= 0 ? QString::fromUtf8(qualityPresets[preset].name) : QStringLiteral("Personnalisé"));
     const QStringList summaries{m_step == 0 ? QStringLiteral("Vos clips y seront rangés, un sous-dossier par jeu.") : QDir::toNativeSeparators(m_config.libraryPath),
-        m_step > 1 && !p.video.targetLabel.isEmpty() ? p.video.targetLabel : QStringLiteral("Capturer l'écran entier évite le cadre jaune ajouté par Windows."),
+        m_step > 1 && !p.video.targetLabel.isEmpty() ? p.video.targetLabel : QStringLiteral("Vos clips montrent un écran entier ou une seule fenêtre, au choix."),
         m_step == 2 ? QStringLiteral("La taille de l'écran choisi est proposée ; tout se change ensuite dans Réglages › Capture.") : quality,
         QStringLiteral("%1 : %2 sur %3 piste%4 séparée%4").arg(m_step > 3 ? QStringLiteral("Retenu") : QStringLiteral("Proposé"), sounds).arg(p.tracks.size()).arg(p.tracks.size() > 1 ? "s" : ""),
         QStringLiteral("Garde les %1 dernières secondes").arg(p.replay.durationSeconds)};

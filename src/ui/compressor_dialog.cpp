@@ -1,7 +1,8 @@
+#include "panorama.h"
+#include <QVariantAnimation>
 #include "compressor_dialog.h"
 #include "delete_prompt.h"
 #include "clip_list.h"
-#include "compare_view.h"
 #include "thumbnail_cache.h"
 #include "core/clip_library.h"
 #include "media/clip_reader.h"
@@ -33,7 +34,8 @@ QString gain(qint64 before, qint64 after) { return before > 0 ? QStringLiteral("
 // A line between the rows of a list, in the colors of the theme.
 QFrame* rowLine() { auto* line = separator(); setThemedStyleSheet(line, QStringLiteral("background: {lineSoft};")); return line; }
 QScrollArea* listWell(QWidget* rows, QWidget*& well) {
-    well = card("well"); auto* layout = new QVBoxLayout(well); layout->setContentsMargins(1, 1, 1, 1);
+    // The well is as tall as its list, whatever room the dialog has: room left over never opens it.
+    well = card("well"); well->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed); auto* layout = new QVBoxLayout(well); layout->setContentsMargins(1, 1, 1, 1);
     auto* scroll = new QScrollArea; scroll->setWidgetResizable(true); scroll->setWidget(rows); scroll->setFrameShape(QFrame::NoFrame); scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); layout->addWidget(scroll);
     return scroll;
 }
@@ -43,9 +45,10 @@ public:
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this); painter.setRenderHint(QPainter::Antialiasing); QPainterPath rounded; rounded.addRoundedRect(rect(), 4, 4); painter.setClipPath(rounded); painter.fillRect(rect(), tk::raised);
-        const auto* preview = m_cache->preview(m_key); const auto* meta = m_cache->meta(m_key);
+        const auto* preview = m_cache->preview(m_key);
         if (!preview) m_cache->request(m_key, m_path);
-        if (preview && !preview->image.isNull()) { painter.setRenderHint(QPainter::SmoothPixmapTransform); painter.drawImage(rect(), preview->image); }
+        // In its own proportions, a clip filmed upright or ultrawide too.
+        if (preview && !preview->image.isNull()) { painter.setRenderHint(QPainter::SmoothPixmapTransform); const auto shown = QSizeF(preview->image.size()).scaled(QSizeF(size()), Qt::KeepAspectRatio); painter.drawImage(QRectF((width() - shown.width()) / 2, (height() - shown.height()) / 2, shown.width(), shown.height()), preview->image); }
     }
 private:
     ThumbnailCache* m_cache; QString m_path, m_key;
@@ -117,7 +120,7 @@ CompressorDialog::CompressorDialog(DiscordBatch* discord, CompressBatch* space, 
     m_overall = new Bar; m_overall->setObjectName("compressor-overall"); m_overall->hide(); headerLayout()->addWidget(m_overall);
     // One face at a time; the hidden ones take no room, so the dialog is always the size of the one shown.
     auto* stages = new QWidget; m_stages = new QVBoxLayout(stages); m_stages->setContentsMargins(0, 0, 0, 0); m_stages->setSpacing(0); body()->addWidget(stages);
-    buildOptions(); buildDiscordWork(); buildSpaceWork(); buildCompare(); buildBatch();
+    buildOptions(); buildDiscordWork(); buildSpaceWork(); buildResultSummary(); buildBatch();
     m_dragAll = new DragAll([this] { QStringList files; for (auto* row : m_jobRows) if (const auto output = static_cast<JobRow*>(row)->output(); !output.isEmpty()) files << output; return files; });
     m_dragAll->setObjectName("compressor-drag-all"); m_dragAll->hide(); footerLeft()->addWidget(m_dragAll);
     m_cancel = new Button(QStringLiteral("Annuler")); m_cancel->setObjectName("compressor-cancel");
@@ -135,7 +138,7 @@ CompressorDialog::CompressorDialog(DiscordBatch* discord, CompressBatch* space, 
     connect(m_close, &QPushButton::clicked, this, &QDialog::accept);
     connect(m_discord, &DiscordBatch::changed, this, [this] { if (m_stage == DiscordWork) refreshDiscord(); });
     connect(m_discord, &DiscordBatch::runningChanged, this, [this] { if (m_stage == DiscordWork) refreshDiscord(); });
-    connect(m_space, &CompressBatch::changed, this, [this] { if (m_stage == SpaceWork || m_stage == Compare) refreshSpace(); else if (m_stage == SpaceBatch) refreshBatch(); });
+    connect(m_space, &CompressBatch::changed, this, [this] { if (m_stage == SpaceWork || m_stage == ResultSummary) refreshSpace(); else if (m_stage == SpaceBatch) refreshBatch(); });
     connect(&m_probe, &QFutureWatcher<QList<DiscordPrepared>>::finished, this, [this] { m_infos = m_probe.result(); updateEstimates(); updateAgain(); });
     // Opened on a library that compresses in the background, or did: it shows where it is, or what it gave.
     if (m_setup.paths.isEmpty() && !m_space->jobs().isEmpty() && !m_space->options().review) { m_goal = Space; showStage(SpaceBatch); return; }
@@ -150,7 +153,7 @@ CompressorDialog::CompressorDialog(DiscordBatch* discord, CompressBatch* space, 
 }
 CompressorDialog::~CompressorDialog() {
     disconnect(&m_probe, nullptr, this, nullptr); m_probe.waitForFinished();
-    if (m_compare) m_compare->close();
+
     // A copy for Discord does not outlive its dialog: what is still being written goes with it once stopped.
     if (m_temporary) {
         if (m_discord && m_discord->running()) { m_discord->cancel(); auto temporary = m_temporary; DiscordBatch* batch = m_discord; auto connection = std::make_shared<QMetaObject::Connection>();
@@ -208,7 +211,7 @@ QWidget* CompressorDialog::buildSpaceOptions() {
             auto* again = new Tag(QStringLiteral("Déjà compressé"), Tag::Warn); again->setObjectName(QStringLiteral("compress-again-%1").arg(index)); again->hide(); line->addWidget(again); m_againTags.append(again);
             line->addWidget(monoLabel(formatBytes(QFileInfo(m_setup.paths[index]).size()), 12, tk::text2)); list->addWidget(row);
         }
-        QWidget* well; auto* scroll = listWell(rows, well); scroll->setFixedHeight(int(std::min(3, std::max(1, count))) * 43); what->addWidget(well);
+        QWidget* well; auto* scroll = listWell(rows, well); scroll->setFixedHeight(int(std::min(3, std::max(1, count))) * 43); well->setObjectName("compress-clips"); what->addWidget(well);
     } else what->addWidget(label(QStringLiteral("%1 clips · %2. Ceux déjà compressés par Clipsapp sont passés ; un clip qui ne gagne rien garde son original.").arg(count).arg(formatBytes(total)), "hint", true));
     layout->addLayout(what);
     // Said, not refused: a clip compressed again loses a little more, for little room.
@@ -220,7 +223,7 @@ QWidget* CompressorDialog::buildSpaceOptions() {
     }
     auto* note = new QHBoxLayout; note->setSpacing(8); note->addWidget(new IconLabel(QStringLiteral("info"), tk::text2, 14), 0, Qt::AlignTop);
     note->addWidget(label(several ? QStringLiteral("Le son, les pistes et leurs noms sont gardés tels quels, comme la date du clip. Chaque clip vérifié remplace son original, qui part à la corbeille.")
-                                   : QStringLiteral("Le son, les pistes et leurs noms sont gardés tels quels, comme la date du clip. Vous comparez les deux versions avant de remplacer l'original."), "hint", true), 1);
+                                   : QStringLiteral("Le son, les pistes et leurs noms sont gardés tels quels, comme la date du clip. Vous validez le gain de place avant de remplacer l’original."), "hint", true), 1);
     layout->addLayout(note);
     if (m_setup.editedChanges) { auto* edited = label(QStringLiteral("Vos modifications non exportées ne sont pas comprises : c'est le fichier du clip qui est compressé."), "warn", true); edited->setObjectName("compress-edited-warning"); layout->addWidget(edited); }
     if (several) {
@@ -303,12 +306,14 @@ void CompressorDialog::buildSpaceWork() {
     m_workStage = label({}, "hint", true); m_workStage->setObjectName("compress-stage"); layout->addWidget(m_workStage);
     page->hide(); m_stages->addWidget(page);
 }
-void CompressorDialog::buildCompare() {
+void CompressorDialog::buildResultSummary() {
     auto* page = new QWidget; auto* layout = new QVBoxLayout(page); layout->setContentsMargins(0, 0, 0, 0); layout->setSpacing(10);
-    m_compare = new CompareView; m_compare->setObjectName("compress-compare"); m_compare->setVolume(m_setup.volume); layout->addWidget(m_compare, 1);
-    connect(m_compare, &CompareView::volumeChanged, this, &CompressorDialog::volumeChanged);
-    auto* hint = new QHBoxLayout; hint->setSpacing(8); hint->addWidget(new IconLabel(QStringLiteral("info"), tk::text2, 14), 0, Qt::AlignTop);
-    hint->addWidget(label(QStringLiteral("Glissez la séparation sur l'image : à gauche l'original, à droite la version compressée. À 100 % et 200 %, chaque pixel du clip est montré tel quel."), "hint", true), 1); layout->addLayout(hint);
+    auto* result=card();auto* body=new QVBoxLayout(result);body->setContentsMargins(22,20,22,20);
+    body->addWidget(caption(QStringLiteral("Espace libéré après remplacement")));
+    m_gain=label({},"strong");m_gain->setObjectName("compression-gain");m_gain->setFont(uiFont(32,QFont::Bold));
+    setThemedStyleSheet(m_gain,"color:{accent};");body->addWidget(m_gain);
+    body->addWidget(label(QStringLiteral("L’original reste intact tant que vous n’avez pas confirmé le remplacement."),"hint",true));
+    layout->addWidget(result);
     m_keep = new Button(QStringLiteral("Garder l'original")); m_keep->setObjectName("compress-keep"); m_keep->hide();
     m_replace = new Button(QStringLiteral("check"), QStringLiteral("Remplacer l'original"), Button::Primary); m_replace->setObjectName("compress-replace"); m_replace->setAutoDefault(false); m_replace->hide();
     footer()->addWidget(m_keep); footer()->addWidget(m_replace);
@@ -320,7 +325,7 @@ void CompressorDialog::buildCompare() {
         const auto answer = confirmTrash(this, {m_space->jobs()[index].source}, false, QStringLiteral("La version compressée prend sa place, sous le même nom."));
         if (answer == Deletion::Kept) return;
         // Both files are let go before the original leaves its place.
-        m_replacing = true; m_compare->close(); m_keep->setEnabled(false); m_replace->setEnabled(false); m_replace->setText(QStringLiteral("Remplacement…"));
+        m_replacing = true; m_keep->setEnabled(false); m_replace->setEnabled(false); m_replace->setText(QStringLiteral("Remplacement…"));
         m_space->replace(index, answer == Deletion::Permanent);
     });
     page->hide(); m_stages->addWidget(page);
@@ -354,13 +359,11 @@ void CompressorDialog::chooseGoal(Goal goal) {
 void CompressorDialog::showStage(Stage stage) {
     m_stage = stage;
     for (int index = 0; index < m_stages->count(); ++index) m_stages->itemAt(index)->widget()->setVisible(index == int(stage));
-    // The comparison is large only while it is shown.
-    m_compare->setMinimumHeight(stage == Compare ? 440 : 0);
-    setFixedWidth(stage == Compare ? 980 : stage == SpaceWork ? 520 : 640);
+    setFixedWidth(stage == SpaceWork ? 520 : 640);
     m_start->setVisible(stage == Options); m_overall->setVisible(stage == DiscordWork || stage == SpaceBatch);
     m_cancel->setVisible(stage == Options); m_stop->hide(); m_background->hide(); m_close->hide(); m_dragAll->hide(); m_details->hide();
-    m_keep->setVisible(stage == Compare); m_replace->setVisible(stage == Compare);
-    if (stage == DiscordWork) refreshDiscord(); else if (stage == SpaceWork || stage == Compare) refreshSpace(); else if (stage == SpaceBatch) refreshBatch();
+    m_keep->setVisible(stage == ResultSummary); m_replace->setVisible(stage == ResultSummary);
+    if (stage == DiscordWork) refreshDiscord(); else if (stage == SpaceWork || stage == ResultSummary) refreshSpace(); else if (stage == SpaceBatch) refreshBatch();
     refit();
 }
 qint64 CompressorDialog::limitBytes() const { for (int index = 0; index < 5; ++index) if (m_limits[index]->isChecked()) return qint64(limits[index].megabytes) * 1000000; return qRound64(m_limit->value() * 1000000); }
@@ -378,7 +381,7 @@ void CompressorDialog::updateAgain() {
     int again = 0;
     for (int index = 0; index < m_infos.size() && index < m_againTags.size(); ++index) { const bool done = m_infos[index].error.isEmpty() && m_infos[index].info.compressed; m_againTags[index]->setVisible(done); again += done; }
     const int count = int(m_setup.paths.size());
-    if (count == 1) m_againWarning->setTexts(QStringLiteral("Ce clip a déjà été compressé par Clipsapp"), QStringLiteral("Le compresser à nouveau lui fait perdre un peu plus de qualité, pour peu de place gagnée. Vous pouvez tout de même continuer, et comparer avant de remplacer l'original."));
+    if (count == 1) m_againWarning->setTexts(QStringLiteral("Ce clip a déjà été compressé par Clipsapp"), QStringLiteral("Le compresser à nouveau lui fait perdre un peu plus de qualité, pour peu de place gagnée. Vous pouvez tout de même continuer, puis décider de garder ou de remplacer l’original."));
     else {
         const bool redo = m_again && m_again->isChecked(); const bool one = again == 1;
         m_againWarning->setTexts(again == count ? QStringLiteral("Ces clips ont déjà été compressés par Clipsapp") : again > 1 ? QStringLiteral("%1 de ces clips ont déjà été compressés par Clipsapp").arg(again) : QStringLiteral("Un de ces clips a déjà été compressé par Clipsapp"),
@@ -407,8 +410,8 @@ void CompressorDialog::updateEstimates() {
             worst = scale; qint64 bigger = 0; for (const auto& limit : limits) if (!bigger && qint64(limit.megabytes) * 1000000 > options.maxBytes) bigger = qint64(limit.megabytes) * 1000000;
             // Said as what will happen: the copy is made all the same, smaller or less sharp.
             const auto better = bigger ? QStringLiteral("Coupez le clip ou visez %1 pour une image plus nette.").arg(formatLimit(bigger)) : QStringLiteral("Coupez le clip pour une image plus nette.");
-            warning = options.autoResize ? QStringLiteral("%1 dans %2 : la copie est faite, mais en %3p et moins nette. %4").arg(roughDuration(edit.endMs - edit.startMs), formatLimit(options.maxBytes)).arg(plan.outputSize.height()).arg(better)
-                                         : QStringLiteral("%1 dans %2 : la copie est faite, mais l'image sera très dégradée. Cochez « Réduire la résolution si nécessaire », ou %3").arg(roughDuration(edit.endMs - edit.startMs), formatLimit(options.maxBytes), better.left(1).toLower() + better.mid(1));
+            warning = options.autoResize ? QStringLiteral("%1 dans %2 : la copie est faite, mais en %3p et moins nette. %4").arg(roughDuration(keptDuration(edit)), formatLimit(options.maxBytes)).arg(plan.outputSize.height()).arg(better)
+                                         : QStringLiteral("%1 dans %2 : la copie est faite, mais l'image sera très dégradée. Cochez « Réduire la résolution si nécessaire », ou %3").arg(roughDuration(keptDuration(edit)), formatLimit(options.maxBytes), better.left(1).toLower() + better.mid(1));
         }
     }
     m_estimateWarning->setText(warning); m_estimateWarning->setVisible(!warning.isEmpty());
@@ -464,11 +467,16 @@ void CompressorDialog::refreshDiscord() {
 void CompressorDialog::refreshSpace() {
     const auto& jobs = m_space->jobs(); if (jobs.isEmpty()) return; const auto& job = jobs.first();
     if (job.state == CompressJob::Review && m_stage == SpaceWork) {
-        showStage(Compare); m_workMark->set(QStringLiteral("compress"), tk::accent, tk::accentSoft);
-        setHeadingTexts(QStringLiteral("Comparez avant de remplacer"), QStringLiteral("%1 → %2 · %3 gagnés (%4)").arg(formatBytes(job.before), formatBytes(job.after), formatBytes(job.before - job.after), gain(job.before, job.after)));
-        m_compare->open(job.source, job.output, job.before, job.after); m_keep->setDefault(true); return;
+        showStage(ResultSummary); m_workMark->set(QStringLiteral("compress"), tk::accent, tk::accentSoft);
+        setHeadingTexts(QStringLiteral("Compression terminée"), QStringLiteral("%1 → %2 · %3 gagnés (%4)").arg(formatBytes(job.before), formatBytes(job.after), formatBytes(job.before - job.after), gain(job.before, job.after)));
+        const auto saved=job.before-job.after;m_gain->setText(formatBytes(saved));
+        if(int ms=motion::duration(530)){
+            auto* a=new QVariantAnimation(this);a->setStartValue(0.);a->setEndValue(1.);a->setDuration(ms);a->setEasingCurve(QEasingCurve::OutCubic);
+            connect(a,&QVariantAnimation::valueChanged,m_gain,[this,saved](QVariant v){m_gain->setText(formatBytes(qRound64(v.toDouble()*saved)));});
+            a->start(QAbstractAnimation::DeleteWhenStopped);
+        } m_keep->setDefault(true); return;
     }
-    if (m_stage == Compare) {
+    if (m_stage == ResultSummary) {
         // The comparison already showed what was gained: the dialog leaves, and the window says it in a notification.
         if (job.state == CompressJob::Replaced && !m_replaced) { m_replaced = true; m_replacing = false; accept(); }
         else if (job.state == CompressJob::Failed && m_replacing) {
@@ -506,7 +514,8 @@ void CompressorDialog::refreshBatch() {
     if (running && index >= 0 && index < size) {
         const auto& job = jobs[index]; m_batchName->setFullText(job.name); m_batchBar->setValue(job.progress / 100.0); const int left = m_space->remainingSeconds();
         m_batchFigures->setText(left >= 0 ? QStringLiteral("%1 % · ≈ %2").arg(job.progress).arg(remaining(left)) : QStringLiteral("%1 %").arg(job.progress)); m_batchStage->setFullText(job.stage);
-        setHeadingTexts(QStringLiteral("Compression de %1 clips").arg(size), QStringLiteral("Clip %1 sur %2 · %3 gagnés").arg(done + 1).arg(size).arg(formatBytes(saved)));
+        if (m_space->waitingForCapture()) setHeadingTexts(QStringLiteral("Compression en pause"), QStringLiteral("La capture perd des images. Le lot reprendra automatiquement."));
+        else setHeadingTexts(QStringLiteral("Compression de %1 clips").arg(size), QStringLiteral("Clip %1 sur %2 · %3 gagnés").arg(done + 1).arg(size).arg(formatBytes(saved)));
     } else {
         m_batchName->setFullText(QStringLiteral("%1 clip%2 remplacé%2").arg(replaced).arg(replaced > 1 ? "s" : "")); m_batchBar->setValue(1); m_batchFigures->setText(formatBytes(saved));
         m_batchStage->setFullText(failed ? QStringLiteral("%1 échec%2 : leur original est gardé.").arg(failed).arg(failed > 1 ? "s" : "") : QStringLiteral("Les autres originaux sont gardés tels quels."));
@@ -532,7 +541,7 @@ void CompressorDialog::reject() {
     switch (m_stage) {
     case DiscordWork: if (m_discord->running()) m_discord->cancel(); break;
     case SpaceWork: if (m_space->running() && m_space->options().review) m_space->cancel(); break;
-    case Compare: if (m_replacing) return; break;
+    case ResultSummary: if (m_replacing) return; break;
     // A library goes on behind the window.
     default: break;
     }

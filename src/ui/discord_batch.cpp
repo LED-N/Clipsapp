@@ -1,4 +1,5 @@
 #include "discord_batch.h"
+#include "core/i18n.h"
 #include "media/clip_reader.h"
 #include "core/game_identity.h"
 #include <QDir>
@@ -33,7 +34,17 @@ DiscordBatch::DiscordBatch(QObject* parent) : QObject(parent), m_exporter(this) 
 }
 DiscordBatch::~DiscordBatch() { disconnect(&m_exporter, nullptr, this, nullptr); disconnect(&m_prepare, nullptr, this, nullptr); }
 QString DiscordBatch::uniquePath(const QString& directory, const QString& base, const QString& suffix) const {
-    return QDir(directory).filePath(safeGameFolder(base) + '-' + QUuid::createUuid().toString(QUuid::Id128).left(10) + suffix);
+    const auto name=safeGameFolder(base);
+    const QDir folder(directory);
+    if (!m_options.keepHighQuality) {
+        // Studio already isolates each job in a unique temporary directory.
+        // Leave the user-facing filename intact, including in the drag payload.
+        for (int i=1;i<=m_jobs.size()+1;++i) {
+            const auto path=folder.filePath(name+(i>1?QString(" (%1)").arg(i):QString{})+suffix);
+            if (!QFileInfo::exists(path)) return path;
+        }
+    }
+    return folder.filePath(name + '-' + QUuid::createUuid().toString(QUuid::Id128).left(10) + suffix);
 }
 int DiscordBatch::count(ShareJob::State state, bool thisBatchOnly) const {
     return int(std::count_if(m_jobs.begin(), m_jobs.end(), [&](const ShareJob& job) { return job.state == state && (!thisBatchOnly || job.batch == m_batch); }));
@@ -72,7 +83,7 @@ void DiscordBatch::remove(int index) {
 }
 void DiscordBatch::begin() {
     if (!QDir().mkpath(m_options.directory)) {
-        for (auto& job : m_jobs) if (job.state == ShareJob::Pending) { job.state = ShareJob::Failed; job.error = QStringLiteral("Impossible de créer le dossier de partage."); }
+        for (auto& job : m_jobs) if (job.state == ShareJob::Pending) { job.state = ShareJob::Failed; job.error = trText("Impossible de créer le dossier de partage."); }
         emit changed(); emit finished(0, count(ShareJob::Failed), false); return;
     }
     m_running = true; m_cancelled = false; m_index = -1; emit runningChanged(true); next();
@@ -81,11 +92,12 @@ void DiscordBatch::next() {
     m_index = -1;
     if (!m_cancelled) for (int index = 0; index < m_jobs.size(); ++index) if (m_jobs[index].state == ShareJob::Pending) { m_index = index; break; }
     if (m_index < 0) { finishBatch(); return; }
-    auto& job = m_jobs[m_index]; job.state = ShareJob::Running; job.progress = 0; job.stage = QStringLiteral("Lecture du clip"); m_clock.restart(); emit changed();
+    auto& job = m_jobs[m_index]; job.state = ShareJob::Running; job.progress = 0; job.stage = trText("Lecture du clip"); m_clock.restart(); emit changed();
     if (job.info && job.edit) {
         m_info = *job.info; m_edit = *job.edit; m_highQuality = true;
+        if (!m_options.keepHighQuality) { compress(m_info,m_edit); return; }
         ClipExportOptions options; options.highQuality = true;
-        const QFileInfo original(m_info.path); const auto path = uniquePath(original.absolutePath(), original.completeBaseName(), "-haute-qualité.mp4");
+        const QFileInfo original(m_info.path); const auto path = uniquePath(original.absolutePath(), original.completeBaseName(), trText("-haute-qualité.mp4"));
         QString error; if (!m_exporter.start(m_info, m_edit, path, error, {"h264_nvenc", "h264_amf", "libopenh264"}, options)) failCurrent(error);
     } else prepare(job.source);
 }
@@ -98,6 +110,8 @@ void DiscordBatch::compress(const ClipInfo& info, ClipEdit edit) {
     ClipExportOptions options; options.maxBytes = m_options.maxBytes; options.codec = m_options.codec; options.autoResize = m_options.autoResize;
     const QStringList encoders = options.codec == "av1" ? QStringList{"libsvtav1"} : options.codec == "hevc" ? QStringList{"hevc_nvenc", "hevc_amf", "libkvazaar"} : QStringList{"h264_nvenc", "h264_amf", "libopenh264"};
     auto& job = m_jobs[m_index]; const auto plan = planSizedExport(info, edit, QFileInfo(info.path).size(), options);
+    job.durationMs = keptDuration(edit);
+    job.codec = plan.copyVideo ? info.videoCodec : options.codec;
     job.copied = plan.copyVideo; job.detail = plan.copyVideo ? QString() : QStringLiteral("%1p %2 FPS").arg(plan.outputSize.height()).arg(qRound(info.fps));
     QString error; const auto path = uniquePath(m_options.directory, QFileInfo(job.source).completeBaseName(), ".discord.mp4");
     if (!m_exporter.start(info, edit, path, error, encoders, options)) failCurrent(error);

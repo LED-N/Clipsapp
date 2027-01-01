@@ -6,6 +6,7 @@ class QLabel;
 namespace clipsapp {
 class Button;
 class ElideLabel;
+class WindowCover;
 // The screenshots full screen, one after the other: the arrows of the keyboard, or those on the
 // sides, go to the previous and the next one in the order of the list.
 class ImageViewer final : public QWidget {
@@ -30,13 +31,15 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
+    bool event(QEvent* event) override;
+    bool focusNextPrevChild(bool next) override;
 private:
     void load(int index);
     void jump(int index);
     void wake();
     void setControlsVisible(bool visible);
     QSize deviceSize() const;
-    QWidget* m_owner; QStringList m_playlist; int m_index = -1, m_wheel = 0; bool m_open = false;
+    QWidget* m_owner; WindowCover* m_cover; QStringList m_playlist; int m_index = -1, m_wheel = 0; bool m_open = false;
     QImage m_image; QSize m_original; QString m_message; QTimer m_hide;
     QWidget* m_top; ElideLabel* m_title; QLabel* m_count; QLabel* m_size; Button* m_previous; Button* m_next;
 };

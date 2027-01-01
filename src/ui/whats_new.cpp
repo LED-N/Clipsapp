@@ -1,7 +1,9 @@
 #include "whats_new.h"
-#include <QComboBox>
+#include "panorama.h"
+#include <QPainterPath>
+#include <QShortcut>
+#include <cmath>
 #include <QDesktopServices>
-#include <QFile>
 #include <QHBoxLayout>
 #include <QPainter>
 #include <QRegularExpression>
@@ -22,191 +24,151 @@ QString inlineMarkdown(const QString& text) {
     html.replace(link, QStringLiteral("<a style=\"color: {accent}; text-decoration: none;\" href=\"\\2\">\\1</a>"));
     return themed(html);
 }
-QList<NoteSection> parseReleaseNotes(const QString& markdown) {
-    QList<NoteSection> sections; NoteSection current; bool inItem = false;
-    static const QRegularExpression version(QStringLiteral("^v?\\d+(\\.\\d+)*$")), aloneBold(QStringLiteral("^\\*\\*([^*]+)\\*\\*:?$")), lead(QStringLiteral("^\\*\\*([^*]+)\\*\\*\\s*:\\s*(.*)$"));
-    const auto close = [&] { if (!current.title.isEmpty() || !current.paragraphs.isEmpty() || !current.items.isEmpty()) sections << current; current = {}; inItem = false; };
-    const auto open = [&](const QString& title) { close(); current.title = title; };
-    for (const auto& raw : markdown.split('\n')) {
-        const auto line = QString(raw).remove('\r'); const auto trimmed = line.trimmed();
-        if (trimmed.isEmpty()) { inItem = false; continue; }
-        if (trimmed.startsWith('#')) {
-            // The heading of the release itself ("## 0.8.3") says nothing the dialog's title does not.
-            const auto title = trimmed.mid(trimmed.indexOf(QRegularExpression(QStringLiteral("[^#]")))).trimmed();
-            if (!version.match(title).hasMatch() && !title.startsWith(QStringLiteral("Clipsapp"))) open(title);
-            continue;
-        }
-        if (const auto bold = aloneBold.match(trimmed); bold.hasMatch()) { open(bold.captured(1).trimmed()); continue; }
-        const int indent = int(line.indexOf(QRegularExpression(QStringLiteral("\\S"))));
-        if (trimmed.startsWith(QStringLiteral("- ")) || trimmed.startsWith(QStringLiteral("* "))) {
-            const auto text = trimmed.mid(2).trimmed();
-            if (indent >= 2 && !current.items.isEmpty()) { current.items.last().details << text; continue; }
-            NoteItem item;
-            if (const auto match = lead.match(text); match.hasMatch() && !match.captured(2).isEmpty()) {
-                item.lead = match.captured(1).trimmed(); item.text = match.captured(2).trimmed(); item.afterLead = item.text;
-                if (!item.text.isEmpty()) item.text[0] = item.text[0].toUpper();
-            } else item.text = text;
-            // In the settings, or a page of the side bar such as the compressor.
-            static const QRegularExpression place(QStringLiteral("\\s*(?:\\*\\*)?((?:Réglages|Barre latérale)\\s*→[^*.]*)(?:\\*\\*)?\\.?\\s*$"));
-            if (const auto found = place.match(item.text); found.hasMatch() && found.capturedStart() > 0) { item.where = found.captured(1).trimmed(); item.text = item.text.left(found.capturedStart()).trimmed(); }
-            if (const auto found = place.match(item.afterLead); found.hasMatch() && found.capturedStart() > 0) item.afterLead = item.afterLead.left(found.capturedStart()).trimmed();
-            current.items << item; inItem = true; continue;
-        }
-        // A line that follows an item without a blank line continues it.
-        if (inItem && !current.items.isEmpty()) {
-            auto& item = current.items.last(); (item.details.isEmpty() ? item.text : item.details.last()) += ' ' + trimmed;
-            if (item.details.isEmpty() && !item.afterLead.isEmpty()) item.afterLead += ' ' + trimmed;
-            continue;
-        }
-        current.paragraphs << trimmed;
-    }
-    close(); return sections;
-}
-QList<ReleaseNotes> changelogReleases(const QString& markdown) {
-    QList<ReleaseNotes> releases; static const QRegularExpression heading(QStringLiteral("^##\\s+v?(\\d+(?:\\.\\d+)*)\\s*$"));
-    for (const auto& raw : markdown.split('\n')) {
-        const auto line = QString(raw).remove('\r');
-        if (const auto match = heading.match(line.trimmed()); match.hasMatch()) { releases.append({match.captured(1), {}}); continue; }
-        if (!releases.isEmpty()) releases.last().notes += line + '\n';
-    }
-    for (auto& release : releases) release.notes = release.notes.trimmed();
-    return releases;
-}
-QList<ReleaseNotes> bundledChangelog() {
-    QFile file(QStringLiteral(":/CHANGELOG.md")); if (!file.open(QIODevice::ReadOnly)) return {};
-    return changelogReleases(QString::fromUtf8(file.readAll()));
-}
-
 namespace {
-struct Look { const char* icon; QColor color, background; };
-Look lookOf(const QString& title) {
-    const auto lower = title.toLower();
-    if (lower.contains(QStringLiteral("nouveaut"))) return {"spark", tk::accent, tk::accentSoft};
-    if (lower.contains(QStringLiteral("amélior"))) return {"up", tk::info, tk::infoSoft};
-    if (lower.contains(QStringLiteral("correct")) || lower.contains(QStringLiteral("retrait"))) return {"check", tk::text2, tk::raised};
-    return {"info", tk::text2, tk::raised};
-}
-QLabel* richLabel(const QString& html, const char* role) {
-    auto* text = label({}, role, true); text->setTextFormat(Qt::RichText); text->setText(html); text->setOpenExternalLinks(true);
-    text->setTextInteractionFlags(Qt::LinksAccessibleByMouse); text->setAlignment(Qt::AlignTop | Qt::AlignLeft); return text;
-}
-class Dot final : public QWidget {
+class Cover final:public QWidget{
 public:
-    explicit Dot(const QColor& color) : m_color(color) { setFixedSize(14, 20); }
-protected:
-    void paintEvent(QPaintEvent*) override { QPainter painter(this); painter.setRenderHint(QPainter::Antialiasing); painter.setPen(Qt::NoPen); painter.setBrush(m_color); painter.drawEllipse(QPointF(5, 10), 3, 3); }
-private:
-    QColor m_color;
+    QImage still;
+    explicit Cover(QImage art):still(std::move(art)){setMinimumHeight(265);}
+    void paintEvent(QPaintEvent*)override{
+        QPainter p(this);p.setRenderHints(QPainter::Antialiasing|QPainter::SmoothPixmapTransform);
+        QPainterPath edge;edge.addRoundedRect(QRectF(rect()).adjusted(.5,.5,-.5,-.5),18,18);p.setClipPath(edge);
+        auto bg=tk::mix(tk::window,tk::accent,.115);
+        p.fillPath(edge,bg);
+        const int half=width()/2;
+        QRectF scene(width()*.39,0,width()*.61,height());
+        if(!still.isNull()){
+            QSizeF enlarged=still.size();enlarged.scale(scene.size(),Qt::KeepAspectRatioByExpanding);
+            QRectF dst(QPointF(),enlarged);dst.moveCenter(scene.center());p.drawImage(dst,still);
+        }
+        else {
+            QRadialGradient light(width()*.84,height()*.23,width()*.5);
+            light.setColorAt(0,tk::mix(tk::accent,tk::info,.4));light.setColorAt(1,tk::surface);
+            p.fillRect(scene,light);
+        }
+        QLinearGradient fade(0,0,width(),0);
+        fade.setColorAt(0,bg);fade.setColorAt(.42,bg);bg.setAlpha(224);fade.setColorAt(.5,bg);bg.setAlpha(16);fade.setColorAt(.76,bg);p.fillPath(edge,fade);
+        const int w=std::min(464,half-62);
+        p.translate(width()-w-32,height()-128);
+        p.setPen(QColor(255,255,255,55));p.setBrush(QColor(9,13,16,232));p.drawRoundedRect(QRect(0,0,w,101),13,13);
+        p.setPen(Qt::NoPen);int count=std::max(3,(w-22)/38);double cell=(w-22.)/count;
+        for(int i=0;i<count;++i){
+            QRectF tile(12+cell*i,12,cell-2,34);QPainterPath clip;clip.addRoundedRect(tile,4,4);
+            p.save();p.setClipPath(clip);p.fillRect(tile,tk::accentSoft);
+            if(!still.isNull())p.drawImage(tile,still,QRectF(still.width()*.5*i/count,0,still.width()*.48,still.height()));
+            p.restore();
+        }
+        for(int row=0;row<2;++row){
+            p.setPen(QPen(row?tk::track(1):tk::accent,1.35));
+            for(int i=13;i<w-11;i+=2){int h=1+int(7*std::abs(std::sin(i*.042+row)*std::cos(i*.29+row)));int y=61+20*row;p.drawLine(i,y-h,i,y+h);}
+        }
+        p.setBrush(Qt::NoBrush);p.setPen(QPen(tk::accent,2));p.drawRoundedRect(QRect(w/4,9,w/2,84),5,5);
+        p.setPen(QPen(Qt::white,1.4));p.drawLine(w*.58,6,w*.58,97);
+    }
 };
-constexpr int dialogWidth = 620;
-// The icon of a new feature, from its name.
-QString featureIcon(const QString& lead) {
-    const auto name = lead.toLower();
-    if (name.contains(QStringLiteral("compress"))) return QStringLiteral("compress");
-    if (name.startsWith(QStringLiteral("son "))) return QStringLiteral("speaker");
-    if (name.contains(QStringLiteral("qualité")) || name.contains(QStringLiteral("capture"))) return QStringLiteral("monitor");
-    if (name.contains(QStringLiteral("enregistr"))) return QStringLiteral("rec");
-    if (name.contains(QStringLiteral("thème"))) return QStringLiteral("star");
-    if (name.contains(QStringLiteral("screenshot"))) return QStringLiteral("camera");
-    if (name.contains(QStringLiteral("buffer")) || name.contains(QStringLiteral("disque"))) return QStringLiteral("save");
-    if (name.contains(QStringLiteral("volume")) || name.contains(QStringLiteral("son"))) return QStringLiteral("speaker");
-    return QStringLiteral("spark");
+QLabel* type(const QString& text,int size,int weight=QFont::Normal,bool wrap=false) {
+    auto* out=label(text,"",wrap);out->setFont(uiFont(size,weight));return out;
 }
-// A new feature stands out: a card of its own, its name large, a sentence or two, and where to find it.
-QWidget* featureCard(const NoteItem& item) {
-    auto* card = new QFrame; card->setObjectName("whats-new-feature");
-    card->setStyleSheet(QStringLiteral("QFrame#whats-new-feature { background: %1; border: 1px solid %2; border-radius: 10px; }").arg(tk::mix(tk::surface, tk::accent, 0.05).name(), tk::mix(tk::line, tk::accent, 0.35).name()));
-    auto* row = new QHBoxLayout(card); row->setContentsMargins(14, 14, 16, 14); row->setSpacing(14);
-    row->addWidget(new IconBox(featureIcon(item.lead), tk::accent, tk::accentSoft, 36), 0, Qt::AlignTop);
-    auto* texts = new QVBoxLayout; texts->setSpacing(4);
-    auto* title = richLabel(inlineMarkdown(item.lead), nullptr); title->setFont(uiFont(16, QFont::DemiBold)); texts->addWidget(title);
-    auto* text = richLabel(inlineMarkdown(item.text), "t2"); texts->addWidget(text);
-    for (const auto& detail : item.details) texts->addWidget(richLabel(QStringLiteral("– ") + inlineMarkdown(detail), "t2"));
-    if (!item.where.isEmpty()) {
-        auto* place = new QLabel(item.where); place->setObjectName("whats-new-where"); place->setFont(uiFont(12, QFont::DemiBold));
-        place->setStyleSheet(QStringLiteral("QLabel { background: %1; color: %2; border-radius: 5px; padding: 3px 8px; }").arg(tk::chip.name(), tk::text2.name()));
-        auto* line = new QHBoxLayout; line->setContentsMargins(0, 6, 0, 0); line->addWidget(place); line->addStretch(); texts->addLayout(line);
-    }
-    row->addLayout(texts, 1); return card;
+void retire(QWidget* w){if(w){w->hide();w->deleteLater();}}
 }
-QWidget* notesView(const QString& markdown) {
-    auto* content = new QWidget; content->setObjectName("whats-new-notes"); auto* layout = new QVBoxLayout(content); layout->setContentsMargins(22, 4, 22, 20); layout->setSpacing(0);
-    const auto sections = parseReleaseNotes(markdown); bool first = true;
-    for (const auto& section : sections) {
-        if (!first) { layout->addSpacing(18); layout->addWidget(separator()); layout->addSpacing(18); } first = false;
-        const auto look = lookOf(section.title); const bool features = QLatin1String(look.icon) == QLatin1String("spark");
-        if (!section.title.isEmpty()) {
-            auto* heading = new QHBoxLayout; heading->setSpacing(10);
-            heading->addWidget(new IconBox(QString::fromLatin1(look.icon), look.color, look.background, 26)); auto* title = label(section.title); title->setFont(uiFont(15, QFont::DemiBold)); heading->addWidget(title); heading->addStretch();
-            layout->addLayout(heading); layout->addSpacing(14);
-        }
-        for (const auto& paragraph : section.paragraphs) { layout->addWidget(richLabel(inlineMarkdown(paragraph), "t2")); layout->addSpacing(10); }
-        for (int index = 0; index < section.items.size(); ++index) {
-            const auto& item = section.items[index];
-            // The new features in cards; improvements and corrections in a short list, one line each.
-            if (features && !item.lead.isEmpty()) { layout->addWidget(featureCard(item)); if (index + 1 < section.items.size()) layout->addSpacing(10); continue; }
-            if (!features) {
-                auto* row = new QHBoxLayout; row->setSpacing(8); row->setContentsMargins(4, 0, 0, 0); row->addWidget(new Dot(look.color), 0, Qt::AlignTop);
-                QString html = item.lead.isEmpty() ? inlineMarkdown(item.text) : QStringLiteral("<b style=\"color: %1;\">%2</b>&nbsp;: %3").arg(tk::text.name(), inlineMarkdown(item.lead), inlineMarkdown(item.afterLead.isEmpty() ? item.text : item.afterLead));
-                for (const auto& detail : item.details) html += QStringLiteral("<br>– ") + inlineMarkdown(detail);
-                auto* text = richLabel(html, "t2");
-                row->addWidget(text, 1); layout->addLayout(row);
-                if (index + 1 < section.items.size()) layout->addSpacing(8);
-                continue;
-            }
-            auto* row = new QHBoxLayout; row->setSpacing(8); row->setContentsMargins(4, 0, 0, 0); row->addWidget(new Dot(look.color), 0, Qt::AlignTop);
-            auto* texts = new QVBoxLayout; texts->setSpacing(3);
-            if (!item.lead.isEmpty()) { auto* lead = richLabel(inlineMarkdown(item.lead), nullptr); lead->setFont(uiFont(14, QFont::DemiBold)); texts->addWidget(lead); texts->addWidget(richLabel(inlineMarkdown(item.text), "t2")); }
-            else texts->addWidget(richLabel(inlineMarkdown(item.text), nullptr));
-            for (const auto& detail : item.details) {
-                auto* line = new QHBoxLayout; line->setSpacing(6); line->setContentsMargins(0, 4, 0, 0);
-                auto* dash = label(QStringLiteral("–"), "t3"); dash->setAlignment(Qt::AlignTop); line->addWidget(dash, 0, Qt::AlignTop); line->addWidget(richLabel(inlineMarkdown(detail), "t2"), 1); texts->addLayout(line);
-            }
-            row->addLayout(texts, 1); layout->addLayout(row);
-            if (index + 1 < section.items.size()) layout->addSpacing(14);
-        }
-    }
-    layout->addStretch(); return content;
-}
-}
-
-WhatsNewDialog::WhatsNewDialog(QWidget* parent, const QList<ReleaseNotes>& releases, int shown, const QString& installedVersion, const QString& previousVersion, const QString& repository)
-    : ModalDialog(parent, dialogWidth), m_releases(releases), m_installed(installedVersion), m_previous(previousVersion), m_repository(repository) {
+JournalPage::JournalPage(QWidget* parent):QWidget(parent),versions(bundledChangelog()){
     setObjectName("whats-new");
-    setHeading(QString(), QString(), new IconBox(QStringLiteral("spark"), tk::accent, tk::accentSoft, 36));
-    if (m_previous.isEmpty() && m_releases.size() > 1) {
-        // The journal: one version at a time, the others in a list, newest first.
-        auto* row = new QHBoxLayout; row->setSpacing(10); row->addWidget(label(QStringLiteral("Version"), "t2"));
-        m_versions = new ChoiceBox; m_versions->setObjectName("whats-new-versions"); m_versions->setMinimumWidth(170);
-        for (const auto& release : m_releases) m_versions->addItem(release.version == m_installed ? QStringLiteral("%1 · installée").arg(release.version) : release.version);
-        row->addWidget(m_versions); row->addStretch(); headerLayout()->addLayout(row);
-        connect(m_versions, &QComboBox::currentIndexChanged, this, [this](int index) { showRelease(index); });
+    auto* across=new QHBoxLayout(this);across->setContentsMargins(0,0,0,0);across->setSpacing(0);
+    auto* side=new QFrame;side->setObjectName("version-rail");side->setFixedWidth(260);
+    setThemedStyleSheet(side,"QFrame#version-rail{background:{header};border-right:1px solid {line};}");
+    auto* nav=new QVBoxLayout(side);nav->setContentsMargins(17,32,17,28);nav->setSpacing(10);
+    nav->addWidget(type("Versions",26,QFont::Bold));nav->addSpacing(12);nav->addWidget(caption("Sur ce PC"));
+    for(int i=0;i<versions.size();++i){
+        bool here=versions[i].version==QStringLiteral(CLIPSAPP_VERSION);
+        if(i==1){nav->addSpacing(5);nav->addWidget(separator());nav->addWidget(caption("Précédentes"));}
+        auto* b=new Button(here?"ok":"history","v"+versions[i].version+(here?"      Installée":""),Button::Ghost,Button::Large);
+        b->setObjectName("release-"+versions[i].version);b->setSpread(true);b->setCheckable(true);b->setFixedHeight(46);
+        nav->addWidget(b);choices<<b;
+        connect(b,&QPushButton::clicked,this,[this,i]{motion::reveal(scroll);openVersion(i);});
     }
-    body()->setContentsMargins(0, 8, 0, 0);
-    // The notes scroll inside the card; the heading and the buttons stay in view.
-    m_scroll = new QScrollArea; m_scroll->setObjectName("whats-new-scroll"); m_scroll->setWidgetResizable(true); m_scroll->setFrameShape(QFrame::NoFrame); m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_scroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")); body()->addWidget(m_scroll);
-    m_page = new Button(QStringLiteral("open"), QStringLiteral("Voir sur GitHub"), Button::Ghost); m_page->setObjectName("whats-new-page"); footerLeft()->addWidget(m_page);
-    auto* done = new Button(m_previous.isEmpty() ? QStringLiteral("Fermer") : QStringLiteral("C'est parti"), Button::Primary); done->setObjectName("whats-new-close"); footer()->addWidget(done);
-    connect(m_page, &QPushButton::clicked, this, [this] { if (m_shown >= 0) QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/%1/releases/tag/v%2").arg(m_repository, m_releases[m_shown].version))); });
-    connect(done, &QPushButton::clicked, this, &QDialog::accept);
-    showRelease(std::clamp(shown, 0, int(m_releases.size()) - 1));
-    // The journal keeps its height from one version to the next: only the notes move.
-    const int room = parent ? parent->window()->height() - (m_versions ? 280 : 230) : 560, tallest = std::max(160, std::min(room, 600));
-    if (m_versions) m_scroll->setFixedHeight(tallest);
-    else { auto* content = m_scroll->widget(); content->setFixedWidth(dialogWidth - 2); const int wanted = content->sizeHint().height(); content->setMinimumWidth(0); content->setMaximumWidth(QWIDGETSIZE_MAX); m_scroll->setFixedHeight(std::clamp(wanted, 160, tallest)); }
-    done->setDefault(true); done->setFocus(); adjustSize();
+    nav->addStretch();
+    auto* back=new Button("back","Retour aux clips",Button::Secondary,Button::Large);nav->addWidget(back);
+    connect(back,&QPushButton::clicked,this,[this]{emit navigate(0);});
+    across->addWidget(side);scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setObjectName("whats-new-scroll");scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);across->addWidget(scroll,1);
+    auto* esc=new QShortcut(Qt::Key_Escape,this);esc->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(esc,&QShortcut::activated,this,[this]{emit navigate(-1);});
 }
-void WhatsNewDialog::showRelease(int index) {
-    if (index < 0 || index >= m_releases.size()) return;
-    m_shown = index; const auto& release = m_releases[index];
-    QString subtitle;
-    if (!m_previous.isEmpty()) subtitle = QStringLiteral("Mise à jour installée, à la place de la version %1.").arg(m_previous);
-    else if (release.version == m_installed) subtitle = QStringLiteral("C'est la version que vous utilisez.");
-    else subtitle = QStringLiteral("Une version précédente. Vous utilisez la %1.").arg(m_installed);
-    setHeadingTexts(QStringLiteral("Quoi de neuf dans Clipsapp %1").arg(release.version), subtitle);
-    if (m_versions && m_versions->currentIndex() != index) { const QSignalBlocker quiet(m_versions); m_versions->setCurrentIndex(index); }
-    m_scroll->setWidget(notesView(release.notes)); m_scroll->verticalScrollBar()->setValue(0);
-    m_page->setVisible(!m_repository.isEmpty());
+void JournalPage::openInstalled(const QImage& cover,const QString& from) {
+    artwork=cover;previous=from;
+    int current=0;for(int i=0;i<versions.size();++i)if(versions[i].version==QStringLiteral(CLIPSAPP_VERSION))current=i;
+    openVersion(current);
+}
+void JournalPage::openVersion(int index) {
+    if(index<0||index>=versions.size())return;
+    release=index;const auto& version=versions[index];
+    for(int i=0;i<choices.size();++i){choices[i]->setChecked(i==index);choices[i]->setTextColor(i==index?tk::accent:tk::text);}
+    sections=parseReleaseNotes(version.notes);
+    for(auto& group:sections)for(auto& para:group.paragraphs){NoteItem item;item.text=para;group.items.append(item);}
+    section=sections.size()>1&&sections[1].title.contains("Amélioration")?1:0;part=0;
+    retire(scroll->takeWidget());details=nullptr;
+    auto* body=new QWidget;page=new QVBoxLayout(body);page->setContentsMargins(36,34,36,32);page->setSpacing(19);
+    auto* top=new QHBoxLayout;top->setSpacing(20);page->addLayout(top);
+    top->addWidget(type("Journal des versions",33,QFont::Bold));top->addWidget(new Tag("v"+version.version,Tag::Ok));
+    top->addStretch();auto* close=new Button("x",QString());close->setObjectName("whats-new-close");close->setToolTip("Fermer le journal · Échap");top->addWidget(close);
+    connect(close,&QPushButton::clicked,this,[this]{emit navigate(-1);});
+    if(!previous.isEmpty()&&version.version==QStringLiteral(CLIPSAPP_VERSION))
+        page->addWidget(label("Mise à jour installée, à la place de la version "+previous+".","t2"));
+    const auto story=journalStory(version.version);
+    auto* hero=new Cover(artwork);page->addWidget(hero);
+    auto* row=new QHBoxLayout(hero);row->setContentsMargins(34,24,16,24);auto* left=new QVBoxLayout;left->setSpacing(14);row->addLayout(left,5);row->addStretch(4);
+    auto* lead=new QHBoxLayout;lead->addWidget(new IconLabel(story.glyph,tk::accent,20));auto* cap=caption("À la une");setThemedStyleSheet(cap,"color:{accent};");lead->addWidget(cap);lead->addStretch();left->addLayout(lead);
+    left->addWidget(type(story.name,30,QFont::Bold,true));auto* intro=type(story.summary,16,QFont::Normal,true);left->addWidget(intro);left->addStretch();
+    auto* go=new Button("arrow",story.action,Button::Primary,Button::Large);go->setObjectName("journal-action");go->setMinimumWidth(222);left->addWidget(go,0,Qt::AlignLeft);
+    connect(go,&QPushButton::clicked,this,[this,story]{emit navigate(story.target);});
+    if(version.version=="1.0.0") {
+        auto* highlights=new QHBoxLayout;highlights->setSpacing(16);page->addLayout(highlights);
+        const auto feature=[&](QString glyph,QString title,QString detail,int dest){
+            auto* b=new QPushButton;b->setObjectName("story-"+glyph);b->setCursor(Qt::PointingHandCursor);
+            setThemedStyleSheet(b,"QPushButton{background:{surface};border:1px solid {line};border-radius:16px;}QPushButton:hover{border-color:{accent};}");
+            auto* v=new QVBoxLayout(b);v->setContentsMargins(18,16,18,16);v->setSpacing(12);
+            auto* h=new QHBoxLayout;h->addWidget(new IconLabel(glyph,tk::accent,19));h->addWidget(type(title,17,QFont::DemiBold,true),1);h->addWidget(new IconLabel("arrow",tk::text2,16));v->addLayout(h);
+            auto* desc=label(detail,"t2",true);desc->setFont(uiFont(14));v->addWidget(desc,1);
+            b->setAccessibleName(title);b->setMinimumHeight(112);b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+            for(auto* child:b->findChildren<QWidget*>())child->setAttribute(Qt::WA_TransparentForMouseEvents);
+            highlights->addWidget(b,1);connect(b,&QPushButton::clicked,this,[this,dest]{emit navigate(dest);});
+        };
+        feature("flag","Signets","Marquez un instant en pleine partie.",27);
+        feature("wave","Réduction du bruit","Atténuez le souffle par piste.",7);
+        feature("export","Export sans perte","Gardez l’image si le début reste intact.",3);
+    }
+    page->addStretch();refreshDetails();scroll->setWidget(body);body->setAutoFillBackground(false);
+    scroll->verticalScrollBar()->setValue(0);
+}
+void JournalPage::refreshDetails(){
+    if(sections.isEmpty())return;
+    if(details){page->removeWidget(details);retire(details);}
+    details=new QWidget;page->insertWidget(page->count()-1,details);
+    auto* rows=new QVBoxLayout(details);rows->setContentsMargins(0,0,0,0);rows->setSpacing(0);
+    auto* tabs=new QHBoxLayout;rows->addLayout(tabs);tabs->setSpacing(8);
+    for(int i=0;i<sections.size();++i){
+        auto* button=new Button(sections[i].title+"   "+QString::number(sections[i].items.size()),Button::Ghost);
+        button->setCheckable(true);button->setChecked(i==section);button->setTextColor(i==section?tk::accent:tk::text2);
+        button->setObjectName("notes-tab-"+QString::number(i));button->setFixedHeight(40);tabs->addWidget(button);
+        connect(button,&QPushButton::clicked,this,[this,i]{section=i;part=0;refreshDetails();});
+    }
+    tabs->addStretch();
+    const auto& group=sections[section];const int pages=std::max(1,(int(group.items.size())+3)/4);
+    tabs->addWidget(type(QString("%1  /  %2").arg(part+1).arg(pages),14,QFont::Medium));tabs->addSpacing(16);
+    for(int step:{-1,1}){
+        auto* b=new Button(step<0?"prev":"next",QString());b->setEnabled(part+step>=0&&part+step<pages);
+        b->setToolTip(step<0?"Page précédente":"Page suivante");tabs->addWidget(b);
+        connect(b,&QPushButton::clicked,this,[this,step]{part+=step;refreshDetails();});
+    }
+    rows->addSpacing(14);
+    for(int i=part*4;i<group.items.size()&&i<part*4+4;++i){
+        const auto& item=group.items[i];rows->addWidget(separator());
+        auto* line=new QHBoxLayout;line->setContentsMargins(12,13,12,13);line->setSpacing(18);
+        if(!item.lead.isEmpty()){auto* key=type(item.lead,15,QFont::DemiBold,true);line->addWidget(key,1,Qt::AlignTop);}
+        auto html=inlineMarkdown(item.text);
+        for(const auto& note:item.details)html+="<br>• "+inlineMarkdown(note);
+        if(!item.where.isEmpty())html+="<br>"+inlineMarkdown(item.where);
+        auto* text=label(html,"t2",true);text->setTextFormat(Qt::RichText);text->setFont(uiFont(15));
+        line->addWidget(text,4);rows->addLayout(line);
+    }
 }
 }

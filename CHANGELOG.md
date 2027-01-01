@@ -1,5 +1,52 @@
 # Journal des versions
 
+## 1.0.0
+
+**Nouveautés**
+
+- **Une nouvelle bibliothèque** — Retrouvez les clips d’hier, vos favoris, les signets et les montages en cours. Passez des grandes vignettes à la liste sans perdre votre sélection.
+- **Du survol au montage** — Survolez une vignette pour parcourir le clip. Un clic ouvre le lecteur, un double-clic ouvre le montage. Sélectionnez plusieurs fichiers pour agir sur tout le groupe.
+- **Un éditeur pleine largeur** — Définissez le début et la fin au-dessus de la timeline avec les crochets ou les touches I et O. Les formes d’onde apparaissent progressivement pendant l’analyse.
+- **Signets nommés** — Cliquez sur un signet pour y accéder, puis appuyez sur Suppr pour le retirer. Un double-clic ouvre les signets du montage.
+- **Captures d’écran** — Recadrez ou annotez une capture puis cliquez sur Enregistrer. L’image remplace l’original, qui rejoint la Corbeille ou reste récupérable pendant cinq secondes selon vos réglages.
+- **Raccourcis manette** — Configurez le replay et la capture plein écran dans une même fenêtre. Chaque manette garde ses deux raccourcis. Les réglages affichent ceux de la dernière manette connectée ou utilisée.
+- **Pistes audio** — Les indicateurs et les formes d’onde suivent le son en direct tant que la page est active. Recherchez une application par nom ou chemin dans la liste des sources.
+- **Réduction du bruit** — Atténuez le souffle d’une piste, écoutez le résultat et choisissez de réduire aussi les bruits entre les phrases. L’enregistrement original reste intact.
+- **Partager avec un lien** — GoFile ouvre un lecteur dans le navigateur. Catbox fournit un lien direct. Au-delà de 200 Mo, vous pouvez compresser une copie avant l’envoi. Ajustez la durée dans le montage.
+- **Formats d’export** — Choisissez la vidéo, le GIF ou le son dans Exporter en local. L’export reprend la date de capture et vous pouvez choisir de supprimer l’original une fois le fichier prêt.
+- **Thèmes personnalisés** — Partez de l’un des trois thèmes, modifiez les couleurs et les dégradés, puis gardez jusqu’à quatre créations. Copiez le code d’un thème pour le partager.
+- **Installation Windows** — Choisissez le français ou l’anglais, le dossier et les options de démarrage. Vous pouvez changer la langue dans Réglages → Système. La désinstallation conserve vos médias et préférences.
+
+**Améliorations**
+
+- **Barre de capture** — L’état du replay et de l’enregistrement reste visible en haut de la fenêtre. La flèche du replay sauvegarde les dernières minutes sans interrompre la partie.
+- **Classement par jeu** — Réorganisez les jeux et les raccourcis par glisser-déposer. Un trait indique la position d’arrivée, y compris au-dessus du premier jeu.
+- **Liste et sélection** — Le bandeau affiche la taille du fichier et permet de mettre un ou plusieurs clips en favori. Effacer les filtres rétablit le tri par date de capture, du plus récent au plus ancien.
+- **Suppression au choix** — En mode définitif, les suppressions successives se regroupent. Chaque ajout relance le délai de cinq secondes pour tout annuler avec Ctrl + Z.
+- **Montage et écoute** — Réglez les volumes piste par piste et retrouvez vos niveaux par jeu. Les changements de lecture et les retours à la bibliothèque sont plus réactifs.
+- **Compresseur** — Suivez la progression des lots en arrière-plan. À la fin d’un export ou d’une compression, le résultat s’ouvre dans l’onglet en cours. Les cartes NVIDIA et Intel compatibles accélèrent le traitement.
+- **Lecture plein écran** — Les clips et les images restent dans la fenêtre principale. Dans le lecteur, appuyez sur Espace pour mettre en pause puis reprendre au même endroit.
+- **Source vidéo** — Choisissez un écran ou une application à partir de son aperçu. Dans la grille des applications, la molette fait défiler les rangées sans rebond.
+- **Manettes** — Les commandes des DualSense, DualShock 4, manettes Xbox et Steam Controller s’éclairent directement sur leur dessin. Les quatre palettes arrière de la Steam Controller sont accessibles.
+- **Sons et notifications** — Perle confirme un clip, Déclic une capture, Nacre le début d’un enregistrement et Repos sa fin. Les volumes et les options muettes sont conservés. Les anciens sons restent disponibles.
+- **Animations** — Les panneaux latéraux se referment vers la droite. La page reste immobile sous les fenêtres de dialogue et pendant les changements d’onglet du journal.
+- **Ressources** — Les aperçus s’arrêtent quand vous ne les regardez plus. La fenêtre cachée limite les rafraîchissements et libère une partie de ses caches.
+- **Diagnostic** — Repérez les pertes d’images, la charge de capture et les conflits possibles. Le rapport copiable rassemble les informations utiles au dépannage.
+- **Mises à jour** — Choisissez l’installation automatique, les notifications ou la recherche manuelle. Après une mise à jour, le journal s’ouvre sur la version installée.
+
+**Corrections**
+
+- **Classement et renommage** — Les boutons de validation appliquent à nouveau les changements aux clips et aux captures. Les signets et les brouillons suivent les déplacements.
+- **Suppression définitive** — Le clic ne laisse plus une boîte de dialogue ouverte. Annulez avec le bouton du bandeau ou Ctrl + Z. Les fichiers protégés restent en place.
+- **Compteur du replay** — Un replay d’une minute reste à 01:00 lorsque le tampon est plein, même si l’encodeur conserve quelques images supplémentaires.
+- **Redimensionnement** — La barre d’aperçu conserve toute sa largeur quand vous réduisez sa hauteur. Les bordures en pointillés restent visibles quand vous redimensionnez la fenêtre.
+- **Capture Windows** — La capture évite le cadre jaune sur les configurations Windows 10 concernées. La cadence sur les écrans rapides sous Windows 11 a été corrigée.
+- **Écran débranché** — Le replay utilise un écran disponible et retrouve le vôtre à son retour. Le démarrage automatique gère aussi un moniteur encore éteint.
+- **Jeux et lanceurs** — La reconnaissance suit les changements de jeu et les dossiers mis à jour. La piste Jeu retrouve les titres ouverts depuis un lanceur.
+- **Sorties audio** — Débrancher un casque ou changer de périphérique pendant la lecture n’interrompt plus le clip.
+- **Images du montage** — Les captures extraites du lecteur utilisent la résolution d’origine et respectent le recadrage.
+- **Changements de thème** — L’onglet sélectionné reste identifiable pendant la transition. Les couleurs s’appliquent également aux messages de verrouillage.
+
 ## 0.8.5
 
 **Nouveautés**

@@ -19,10 +19,10 @@ void applyTheme(QApplication& application);
 // theme shows at once. The values here are those of the default theme.
 namespace tk {
 constexpr QColor rgb(unsigned value, int alpha = 255) { return QColor(int(value >> 16 & 255), int(value >> 8 & 255), int(value & 255), alpha); }
-inline QColor window = rgb(0x0C0E12), rail = rgb(0x101318), surface = rgb(0x14181E), raised = rgb(0x1A1F27), hover = rgb(0x212732), press = rgb(0x282F3B), field = rgb(0x0F1217), header = rgb(0x111419);
-inline QColor line = rgb(0x242A34), lineSoft = rgb(0x1E242C), lineStrong = rgb(0x323A47), lineHover = rgb(0x3B4553), control = rgb(0x4A5464), chip = rgb(0x1F242D), selected = rgb(0x262D38);
-inline QColor text = rgb(0xE9EDF3), text2 = rgb(0xA1AABA), text3 = rgb(0x8A94A5), textOff = rgb(0x566070), muted = rgb(0x7C8696);
-inline QColor accent = rgb(0x6FE3B4), accentHover = rgb(0x8BEBC4), accentPress = rgb(0x55CFA0), onAccent = rgb(0x05261A), accentSoft = rgb(0x12302A), accentLine = rgb(0x2F7A5F), liveBg = rgb(0x11251F), liveLine = rgb(0x1D3F33);
+inline QColor window = rgb(0x0F1418), rail = rgb(0x11181B), surface = rgb(0x192024), raised = rgb(0x20272C), hover = rgb(0x262F34), press = rgb(0x30383D), field = rgb(0x101619), header = rgb(0x141B1F);
+inline QColor line = rgb(0x283135), lineSoft = rgb(0x212A2E), lineStrong = rgb(0x364046), lineHover = rgb(0x404E54), control = rgb(0x4A5464), chip = rgb(0x1F242D), selected = rgb(0x262D38);
+inline QColor text = rgb(0xF2F7F6), text2 = rgb(0xA1AABA), text3 = rgb(0x8A94A5), textOff = rgb(0x566070), muted = rgb(0x7C8696);
+inline QColor accent = rgb(0x69E1BC), accentHover = rgb(0x8BEBC4), accentPress = rgb(0x55CFA0), onAccent = rgb(0x05261A), accentSoft = rgb(0x1C3834), accentLine = rgb(0x2F7A5F), liveBg = rgb(0x11251F), liveLine = rgb(0x1D3F33);
 inline QColor accentOff = rgb(0x173229), onAccentOff = rgb(0x4F7A69), highlight = rgb(0x1D4A3B);
 inline QColor warn = rgb(0xF2B35E), warnSoft = rgb(0x352812), warnBg = rgb(0x241D10), warnLine = rgb(0x4D3B1C), warnText = rgb(0xE9D3B0);
 inline QColor danger = rgb(0xF2777C), dangerSoft = rgb(0x3A1C1F), dangerBg = rgb(0x2A171A), dangerLine = rgb(0x5A2A30);
@@ -36,10 +36,11 @@ QColor track(int index);
 }
 // What a theme is made of: a few colors, from which every other is derived, and its gradients.
 struct ThemeColors {
-    QColor background = tk::rgb(0x0C0E12), accent = tk::rgb(0x6FE3B4), text = tk::rgb(0xE9EDF3);
-    bool windowGradient = false; QColor windowEnd = tk::rgb(0x0C0E12);
-    bool accentGradient = false; QColor accentEnd = tk::rgb(0x6FE3B4);
+    QColor background = tk::rgb(0x0F1418), accent = tk::rgb(0x69E1BC), text = tk::rgb(0xF2F7F6);
+    bool windowGradient = false; QColor windowEnd = tk::rgb(0x0F1418);
+    bool accentGradient = false; QColor accentEnd = tk::rgb(0x69E1BC);
     int angle = 135;
+    int base = 0;
     bool operator==(const ThemeColors& other) const;
 };
 struct ThemePreset { QString id, name; ThemeColors colors; };
@@ -48,6 +49,7 @@ QList<ThemePreset> themePresets();
 // Every color of the interface from these, and the style sheet written again from them; what is
 // open is drawn again.
 void applyColors(const ThemeColors& colors);
+void applyShellPalette(const ThemeColors& colors);
 // The style of a primary surface (main button, gauge): the accent, or its gradient.
 QBrush accentBrush(const QRectF& box);
 // Dark themes only, for now: a background too light is darkened, a text too dark is lightened.
@@ -79,4 +81,11 @@ QString themed(QString text);
 void setThemedStyleSheet(QWidget* widget, const QString& sheet);
 void setThemedText(QLabel* label, const QString& text);
 void setThemedToolTip(QWidget* widget, const QString& tip);
+// What a control says when it is pointed at, in one shape everywhere: its name and its key, a sentence, then each
+// value or case on a line of its own, its name in bold, and a last line for what is worth knowing beyond them.
+// The colors are written by name and become those of the theme when the tip is shown.
+struct TipLine { QString name, text; };
+QString tip(const QString& title, const QString& text = {}, const QList<TipLine>& lines = {}, const QString& keys = {}, const QString& note = {});
+// A tip as it is shown. A plain one is given the same shape: « Nom (Touche) » is a name and its key.
+QString shownTip(const QString& tip);
 }

@@ -1,4 +1,5 @@
 #include "source_catalog.h"
+#include "core/i18n.h"
 #include <QGuiApplication>
 #include <QScreen>
 #include <QProcess>
@@ -12,25 +13,25 @@ SourceCatalog SourceCatalog::discover() {
     SourceCatalog catalog;
     const bool wayland = QGuiApplication::platformName().contains("wayland");
     if (wayland) {
-        catalog.videoTargets.append({"portal:choose", QStringLiteral("Choisir l'écran ou la fenêtre au démarrage")});
-        catalog.notes << QStringLiteral("La sélection de l'image se fera dans la fenêtre de partage du système.");
+        catalog.videoTargets.append({"portal:choose", trText("Choisir l'écran ou la fenêtre au démarrage")});
+        catalog.notes << trText("La sélection de l'image se fera dans la fenêtre de partage du système.");
     } else {
         for (const auto* screen : QGuiApplication::screens()) {
             const auto size = screen->size();
-            catalog.videoTargets.append({"screen:" + screen->name(), QStringLiteral("Écran %1 · %2 × %3").arg(screen->name()).arg(size.width()).arg(size.height())});
+            catalog.videoTargets.append({"screen:" + screen->name(), trText("Écran %1 · %2 × %3").arg(screen->name()).arg(size.width()).arg(size.height())});
         }
     }
     QProcess process;
     process.start("pw-dump", QStringList{});
     if (!process.waitForStarted(500) || !process.waitForFinished(2000)) {
         process.kill(); process.waitForFinished(500);
-        catalog.notes << QStringLiteral("La liste audio nécessite PipeWire et la commande pw-dump.");
+        catalog.notes << trText("La liste audio nécessite PipeWire et la commande pw-dump.");
         return catalog;
     }
     QJsonParseError error;
     const auto document = QJsonDocument::fromJson(process.readAllStandardOutput(), &error);
     if (process.exitCode() != 0 || error.error != QJsonParseError::NoError || !document.isArray()) {
-        catalog.notes << QStringLiteral("Les flux audio PipeWire ne sont pas accessibles."); return catalog;
+        catalog.notes << trText("Les flux audio PipeWire ne sont pas accessibles."); return catalog;
     }
     QSet<QString> applications;
     for (const auto& value : document.array()) {

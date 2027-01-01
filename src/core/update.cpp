@@ -1,4 +1,7 @@
 #include "update.h"
+#include "core/i18n.h"
+#include "install_package.h"
+#include <QRegularExpression>
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
@@ -20,10 +23,11 @@ const char* const earlierManifestName = "manifest.txt";
 QSet<QString> readManifest(const QString& directory) {
     QSet<QString> files; QFile file(QDir(directory).filePath(manifestName));
     if (!file.exists()) file.setFileName(QDir(directory).filePath(earlierManifestName));
-    if (!file.open(QIODevice::ReadOnly)) return files;
+    if (!plainPath(file.fileName()) || !file.open(QIODevice::ReadOnly) || file.size()>1024*1024) return files;
     for (const auto& raw : file.readAll().split('\n')) {
         const auto path = QDir::fromNativeSeparators(QString::fromUtf8(raw).trimmed());
         if (path.isEmpty() || QDir::isAbsolutePath(path) || path.contains(QLatin1Char(':')) || path.split('/').contains(QStringLiteral("..")) || path.startsWith(QStringLiteral(".update"))) continue;
+        if (QDir::cleanPath(path)!=path || path=="." || path.contains(QChar::Null)) continue;
         files.insert(path);
     }
     return files;
@@ -34,11 +38,14 @@ void removeEmptiedFolders(const QString& installDirectory, const QSet<QString>& 
     QSet<QString> folders;
     for (auto relative : files) while (relative.contains('/')) { relative = relative.section('/', 0, -2); folders.insert(relative); }
     auto ordered = folders.values(); std::sort(ordered.begin(), ordered.end(), [](const QString& left, const QString& right) { return left.count('/') > right.count('/'); });
-    const QDir install(installDirectory); for (const auto& folder : ordered) install.rmdir(folder);
+    const QDir install(installDirectory);
+    for (const auto& folder : ordered)
+        if (plainPath(install.filePath(folder))) install.rmdir(folder);
 }
 struct Move { QString from, to; };
 bool move(const QString& from, const QString& to, QList<Move>& done) {
-    if (!QDir().mkpath(QFileInfo(to).absolutePath()) || !QFile::rename(from, to)) return false;
+    if (!plainPath(from) || !plainPath(to) || !QDir().mkpath(QFileInfo(to).absolutePath()) ||
+        !QFile::rename(from,to)) return false;
     done.append({from, to}); return true;
 }
 }
@@ -62,11 +69,11 @@ QVersionNumber versionOfTag(const QString& tag) {
 bool newerVersion(const QVersionNumber& candidate, const QVersionNumber& current) { return QVersionNumber::compare(candidate.normalized(), current.normalized()) > 0; }
 std::optional<UpdateInfo> parseRelease(const QByteArray& json, const QString& assetSuffix, QString& error) {
     QJsonParseError problem; const auto document = QJsonDocument::fromJson(json, &problem);
-    if (!document.isObject()) { error = QStringLiteral("Réponse de GitHub illisible."); return {}; }
+    if (!document.isObject()) { error = trText("Réponse de GitHub illisible."); return {}; }
     const auto release = document.object();
-    if (release.value("draft").toBool() || release.value("prerelease").toBool()) { error = QStringLiteral("La dernière publication n'est pas une version finale."); return {}; }
+    if (release.value("draft").toBool() || release.value("prerelease").toBool()) { error = trText("La dernière publication n'est pas une version finale."); return {}; }
     UpdateInfo info; info.version = versionOfTag(release.value("tag_name").toString());
-    if (info.version.isNull()) { error = QStringLiteral("La dernière publication n'a pas de numéro de version."); return {}; }
+    if (info.version.isNull()) { error = trText("La dernière publication n'a pas de numéro de version."); return {}; }
     info.title = release.value("name").toString().trimmed(); info.notes = release.value("body").toString().trimmed(); info.page = QUrl(release.value("html_url").toString());
     for (const auto& value : release.value("assets").toArray()) {
         const auto asset = value.toObject(); const auto name = asset.value("name").toString();
@@ -75,7 +82,7 @@ std::optional<UpdateInfo> parseRelease(const QByteArray& json, const QString& as
         const auto digest = asset.value("digest").toString(); if (digest.startsWith(QStringLiteral("sha256:"))) info.sha256 = digest.mid(7).toLatin1().toLower();
         break;
     }
-    if (!info.download.isValid() || info.fileName.isEmpty() || info.bytes <= 0) { error = QStringLiteral("La version %1 n'a pas d'archive pour ce système.").arg(info.version.toString()); return {}; }
+    if (!info.download.isValid() || info.fileName.isEmpty() || info.bytes <= 0) { error = trText("La version %1 n'a pas d'archive pour ce système.").arg(info.version.toString()); return {}; }
     return info;
 }
 bool trustedDownload(const QUrl& download, const QString& repository) {
@@ -95,16 +102,37 @@ QString stagedRoot(const QString& unpackedDirectory, const QString& executableNa
 }
 bool applyUpdate(const QString& stagedDirectory, const QString& installDirectory, const QString& executableName, QString& error) {
     const QDir staged(stagedDirectory), install(installDirectory);
-    if (stagedDirectory.isEmpty() || !staged.exists(executableName)) { error = QStringLiteral("L'archive ne contient pas %1.").arg(executableName); return false; }
+    if (stagedDirectory.isEmpty() || !staged.exists(executableName)) { error = trText("L'archive ne contient pas %1.").arg(executableName); return false; }
+    if (!plainPath(staged.absolutePath()) || !plainPath(install.absolutePath()) ||
+        !plainPath(updateWorkDirectory(installDirectory)) || containsPath(staged.absolutePath(),install.absolutePath())) {
+        error=trText("Dossier de mise à jour incompatible."); return false;
+    }
     // What the version in place shipped, read before anything moves: the new list may take its place.
     const auto previous = readManifest(install.absolutePath());
     QStringList incoming; QDirIterator walk(staged.absolutePath(), QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
     while (walk.hasNext()) { const auto relative = staged.relativeFilePath(walk.next()); if (!relative.startsWith(QStringLiteral(".update"))) incoming.append(relative); }
     const QDir aside(QDir(updateWorkDirectory(installDirectory)).filePath(QStringLiteral("old-%1").arg(QDateTime::currentMSecsSinceEpoch())));
+    if (!plainPath(aside.path()) || aside.exists()) {error=trText("Destination de mise à jour indisponible.");return false;}
+    // Old releases tracked their own files in the manifest too. A user
+    // file at the same path as a newly shipped dependency must survive.
+    for (const auto& relative:incoming) {
+        const auto target=install.filePath(relative);
+        if (!plainPath(staged.filePath(relative)) || !plainPath(target) ||
+            (QFileInfo::exists(target) && !previous.contains(relative))) {
+            error=trText("Un fichier existant empêche la mise à jour. ")+relative; return false;
+        }
+    }
     QList<Move> done;
     const auto undo = [&](const QString& what) {
-        for (auto step = done.crbegin(); step != done.crend(); ++step) QFile::rename(step->to, step->from);
-        error = QStringLiteral("%1 n'a pas pu être remplacé. La version actuelle est restée en place.").arg(QDir::toNativeSeparators(what)); return false;
+        bool restored=true;
+        for (auto step = done.crbegin(); step != done.crend(); ++step) restored&=QFile::rename(step->to,step->from);
+        if (!restored) {
+            error=trText("Restauration incomplète. Les fichiers sont dans ")+QDir::toNativeSeparators(aside.path());
+            return false;
+        }
+        removeEmptiedFolders(aside.path(),previous);
+        QDir().rmdir(aside.path());
+        error = trText("%1 n'a pas pu être remplacé. La version actuelle est restée en place.").arg(QDir::toNativeSeparators(what)); return false;
     };
     for (const auto& relative : incoming) {
         const auto target = install.filePath(relative);
@@ -121,12 +149,53 @@ bool applyUpdate(const QString& stagedDirectory, const QString& installDirectory
     removeEmptiedFolders(install.absolutePath(), previous);
     return true;
 }
-void clearUpdateLeftovers(const QString& installDirectory) {
-    QDir work(updateWorkDirectory(installDirectory)); if (!work.exists()) return;
-    // An update made by an earlier version set its files aside without their folders: those it emptied go now.
-    QSet<QString> previous; for (const auto& aside : work.entryList({QStringLiteral("old-*")}, QDir::Dirs)) previous.unite(readManifest(work.filePath(aside)));
-    work.removeRecursively();
-    removeEmptiedFolders(installDirectory, previous);
+void clearUpdateLeftovers(const QString& installDirectory,const QString& library) {
+    const QDir work(updateWorkDirectory(installDirectory));
+    if (!work.exists() || !plainPath(work.path()) || containsPath(work.path(),library)) return;
+    // Never delete .update recursively. An older portable installation
+    // may share its folder with personal files. Accept only old application
+    // paths from a manifest, and keep directories that contain anything else.
+    static const QRegularExpression stamp("^old-[0-9]{1,16}\\z");
+    static const QRegularExpression flat(
+        "^(?:(?:[A-Za-z0-9_+-]+/)*[A-Za-z0-9_+.-]+\\.dll|ffmpeg\\.exe|deep-filter\\.exe|"
+        "third_party/licenses/[A-Za-z0-9_+.-]+\\.(?:txt|json)|THIRD_PARTY\\.md|README\\.md|CHANGELOG\\.md)\\z");
+    for (const auto& name:work.entryList(QDir::Dirs|QDir::NoSymLinks|QDir::NoDotAndDotDot)) {
+        const QDir old(work.filePath(name));
+        if (!stamp.match(name).hasMatch() || !plainPath(old.path())) continue;
+        const auto list=readManifest(old.path());
+        const QString manifest=old.exists(manifestName)?manifestName:earlierManifestName;
+        if (!list.contains(manifest)) continue;
+        QSet<QString> owned;
+        bool clean=true;
+        for (const auto& file:list) {
+            if (file==manifest) continue;
+            if (!installFileName(file,"Clipsapp") && file!="Desinstaller Clipsapp.bat" &&
+                !(manifest==earlierManifestName && !file.contains("..") && flat.match(file).hasMatch())) continue;
+            const auto path=old.filePath(file);
+            if (!plainPath(path)) {clean=false; continue;}
+            owned.insert(file);
+            if (QFileInfo::exists(path) && !QFile::remove(path)) clean=false;
+        }
+        if (clean && plainPath(old.filePath(manifest))) QFile::remove(old.filePath(manifest));
+        owned.insert(manifest);
+        removeEmptiedFolders(old.path(),owned);
+        removeEmptiedFolders(installDirectory,owned);
+        QDir().rmdir(old.path());
+    }
+    // Older versions unpacked releases into new/. Prune empty folders
+    // left by a successful move. New downloads use private temporary dirs.
+    const QDir unpacked(work.filePath("new"));
+    if (unpacked.exists() && plainPath(unpacked.path())) {
+        auto files=readManifest(installDirectory);
+        removeEmptiedFolders(unpacked.path(),files);
+        for (const auto& group:unpacked.entryList(QDir::Dirs|QDir::NoDotAndDotDot|QDir::NoSymLinks)) {
+            const auto inner=unpacked.filePath(group);
+            if (plainPath(inner)) { removeEmptiedFolders(inner,files); QDir().rmdir(inner); }
+        }
+        QDir().rmdir(unpacked.path());
+    }
+    if (plainPath(work.filePath("download"))) work.rmdir("download");
+    QDir().rmdir(work.path());
 }
 bool publishedCopy(const QString& installDirectory) { return QFile::exists(QDir(installDirectory).filePath(manifestName)) || QFile::exists(QDir(installDirectory).filePath(earlierManifestName)); }
 }

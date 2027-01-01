@@ -1,9 +1,12 @@
+#include <QTimer>
+#include <QFutureWatcher>
+#include <QtConcurrent>
+#include "media/clip_reader.h"
 #include "clip_list.h"
 #include "thumbnail_cache.h"
 #include "widgets.h"
 #include "core/clip_library.h"
 #include <QContextMenuEvent>
-#include <QDrag>
 #include <QFileInfo>
 #include <QLineEdit>
 #include <QMimeData>
@@ -13,14 +16,8 @@
 #include <QScrollBar>
 #include <QSet>
 #include <algorithm>
-#ifdef Q_OS_WIN
+#include "file_drag.h"
 #include <QDir>
-#include <shlobj.h>
-#include <shobjidl.h>
-#include <dwmapi.h>
-#include <uiautomationclient.h>
-#include <vector>
-#endif
 
 namespace clipsapp {
 namespace {
@@ -29,146 +26,22 @@ QString durationText(qint64 ms) { const auto seconds = (ms + 500) / 1000; return
 void paintRowButton(QPainter* painter, const QRectF& rect, const QString& iconName, const QString& text, bool hovered, bool ghost = false) {
     painter->save(); painter->setRenderHint(QPainter::Antialiasing);
     if (ghost) { painter->setPen(Qt::NoPen); painter->setBrush(hovered ? tk::raised : QColor(Qt::transparent)); }
-    else { painter->setPen(QPen(hovered ? tk::lineHover : tk::lineStrong, 1)); painter->setBrush(hovered ? tk::hover : tk::raised); }
+    // As the buttons of the pages, a flat surface without an outline.
+    else { painter->setPen(Qt::NoPen); painter->setBrush(hovered ? tk::press : tk::hover); }
     painter->drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
     const QColor color = ghost && !hovered ? tk::text2 : tk::text;
     if (text.isEmpty()) paintIcon(*painter, iconName, QRectF(rect.center().x() - 8, rect.center().y() - 8, 16, 16), color);
     else {
-        const auto font = uiFont(12, QFont::DemiBold); const double width = 16 + 6 + QFontMetrics(font).horizontalAdvance(text); double x = rect.x() + (rect.width() - width) / 2;
+        const auto font = uiFont(12, QFont::Medium); const double width = 16 + 6 + QFontMetrics(font).horizontalAdvance(text); double x = rect.x() + (rect.width() - width) / 2;
         paintIcon(*painter, iconName, QRectF(x, rect.center().y() - 8, 16, 16), color); x += 22;
         painter->setFont(font); painter->setPen(color); painter->drawText(QRectF(x, rect.y(), rect.right() - x, rect.height()), Qt::AlignVCenter | Qt::AlignLeft, text);
     }
     painter->restore();
 }
 int rowButtonWidth(const QString& text) { return 10 + 16 + 6 + QFontMetrics(uiFont(12, QFont::DemiBold)).horizontalAdvance(text) + 10 + 2; }
-QPixmap dragCard(const QWidget* source, const QList<QUrl>& urls) {
-    const auto ratio = source->devicePixelRatioF(); QPixmap card(QSize(320, 58) * ratio); card.setDevicePixelRatio(ratio); card.fill(Qt::transparent);
-    QPainter painter(&card); painter.setRenderHint(QPainter::Antialiasing);
-    painter.setBrush(tk::raised); painter.setPen(QPen(tk::accent, 1)); painter.drawRoundedRect(QRectF(1, 1, 318, 56), 8, 8);
-    painter.setFont(uiFont(13, QFont::DemiBold)); painter.setPen(tk::text);
-    const auto title = urls.size() == 1 ? QFileInfo(urls.first().toLocalFile()).fileName() : QStringLiteral("%1 clips").arg(urls.size());
-    painter.drawText(QRect(14, 7, 292, 22), Qt::AlignVCenter, painter.fontMetrics().elidedText(title, Qt::ElideRight, 292));
-    painter.setFont(uiFont(12)); painter.setPen(tk::accent); painter.drawText(QRect(14, 30, 292, 20), Qt::AlignVCenter, QStringLiteral("Déposer dans Discord"));
-    return card;
 }
-}
-QList<QUrl> existingFileUrls(const QStringList& paths) {
-    QList<QUrl> urls; QSet<QString> seen;
-    for (const auto& entry : paths) {
-        const QFileInfo file(entry);
-        if (!file.isFile() || !file.isReadable()) continue;
-        const auto path = file.absoluteFilePath(); if (seen.contains(path)) continue;
-        seen.insert(path); urls.append(QUrl::fromLocalFile(path));
-    }
-    return urls;
-}
-#ifdef Q_OS_WIN
-namespace {
-// Windows 11 brings an application forward when a dragged file rests on its taskbar button, but not
-// on every machine (not here, from the Explorer either). The drag does it itself: resting there a
-// moment, the button is read through UI Automation and the window of its application comes up.
-class TaskbarHover {
-public:
-    TaskbarHover() {
-        // CUIAutomation and IUIAutomation, spelled out: MinGW does not define them.
-        const CLSID automation{0xff48dba4, 0x60ef, 0x4201, {0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}};
-        const IID client{0x30cbe57d, 0xd9d0, 0x452a, {0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee}};
-        if (FAILED(CoCreateInstance(automation, nullptr, CLSCTX_INPROC_SERVER, client, reinterpret_cast<void**>(&s_automation)))) s_automation = nullptr;
-        s_button.clear(); s_since = 0; s_done = false; m_timer = SetTimer(nullptr, 0, 120, &TaskbarHover::tick);
-    }
-    ~TaskbarHover() { if (m_timer) KillTimer(nullptr, m_timer); if (s_automation) s_automation->Release(); s_automation = nullptr; }
-private:
-    static void CALLBACK tick(HWND, UINT, UINT_PTR, DWORD) {
-        POINT cursor{}; if (!s_automation || !GetCursorPos(&cursor)) return;
-        wchar_t kind[64] = {}; GetClassNameW(GetAncestor(WindowFromPoint(cursor), GA_ROOT), kind, 64);
-        if (wcscmp(kind, L"Shell_TrayWnd") != 0 && wcscmp(kind, L"Shell_SecondaryTrayWnd") != 0) { s_button.clear(); return; }
-        IUIAutomationElement* element = nullptr; if (FAILED(s_automation->ElementFromPoint(cursor, &element)) || !element) return;
-        BSTR name = nullptr, id = nullptr; element->get_CurrentName(&name); element->get_CurrentAutomationId(&id); element->Release();
-        const auto text = name ? QString::fromWCharArray(name) : QString(), appId = id ? QString::fromWCharArray(id) : QString(); SysFreeString(name); SysFreeString(id);
-        const auto button = appId + QLatin1Char('|') + text;
-        if (button != s_button) { s_button = button; s_since = GetTickCount64(); s_done = false; return; }
-        if (s_done || text.isEmpty() || GetTickCount64() - s_since < 700) return;
-        s_done = true; if (const auto window = windowFor(text, appId)) bringForward(window);
-    }
-    // « Discord - 1 fenêtre en cours d'exécution »: the application is named first; the id of the button
-    // often holds the name of its program (« Appid: com.squirrel.Discord.Discord »).
-    static HWND windowFor(const QString& text, const QString& appId) {
-        struct Search { QString app, id; HWND best = nullptr; int score = 0; } search{text.section(QStringLiteral(" - "), 0, 0).trimmed(), appId};
-        EnumWindows([](HWND window, LPARAM data) -> BOOL {
-            auto& search = *reinterpret_cast<Search*>(data);
-            if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER) || (GetWindowLongW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
-            BOOL cloaked = FALSE; DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)); if (cloaked) return TRUE;
-            DWORD process = 0; GetWindowThreadProcessId(window, &process); if (process == GetCurrentProcessId()) return TRUE;
-            wchar_t title[256] = {}; GetWindowTextW(window, title, 256); const auto caption = QString::fromWCharArray(title); if (caption.isEmpty()) return TRUE;
-            QString program;
-            if (const HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process)) {
-                wchar_t path[MAX_PATH] = {}; DWORD size = MAX_PATH; if (QueryFullProcessImageNameW(handle, 0, path, &size)) program = QFileInfo(QString::fromWCharArray(path)).completeBaseName();
-                CloseHandle(handle);
-            }
-            int score = 0;
-            if (!program.isEmpty() && search.id.contains(program, Qt::CaseInsensitive)) score += 3;
-            if (!program.isEmpty() && (search.app.startsWith(program, Qt::CaseInsensitive) || program.startsWith(search.app, Qt::CaseInsensitive))) score += 2;
-            if (!search.app.isEmpty() && caption.contains(search.app, Qt::CaseInsensitive)) score += 1;
-            // The windows come from the front: on a tie, the one seen last stays chosen.
-            if (score > search.score) { search.score = score; search.best = window; }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&search));
-        return search.best;
-    }
-    static void bringForward(HWND window) {
-        if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
-        // Once another application is in front, Windows may refuse the plain request: the switch of Alt+Tab is asked then.
-        if (!SetForegroundWindow(window)) SwitchToThisWindow(window, TRUE);
-    }
-    inline static IUIAutomation* s_automation = nullptr; inline static QString s_button; inline static ULONGLONG s_since = 0; inline static bool s_done = false;
-    UINT_PTR m_timer = 0;
-};
-// The drag of the Explorer itself: a shell data object with its drag image. Only this one lets the
-// taskbar of Windows 11 bring forward the application hovered, Discord say, before the file is dropped.
-bool shellFileDrag(QWidget* source, const QList<QUrl>& urls, const QPixmap& card) {
-    std::vector<PIDLIST_ABSOLUTE> items;
-    const auto release = [&items] { for (auto* item : items) CoTaskMemFree(item); };
-    for (const auto& url : urls) {
-        PIDLIST_ABSOLUTE item = nullptr;
-        if (FAILED(SHParseDisplayName(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(url.toLocalFile()).utf16()), nullptr, &item, 0, nullptr))) { release(); return false; }
-        items.push_back(item);
-    }
-    IShellItemArray* array = nullptr; IDataObject* data = nullptr;
-    const bool made = SUCCEEDED(SHCreateShellItemArrayFromIDLists(UINT(items.size()), const_cast<PCIDLIST_ABSOLUTE_ARRAY>(items.data()), &array))
-        && SUCCEEDED(array->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data)));
-    if (array) array->Release(); release();
-    if (!made) { if (data) data->Release(); return false; }
-    IDragSourceHelper* helper = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&helper)))) {
-        const auto image = card.toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
-        SHDRAGIMAGE picture{}; picture.sizeDragImage = {image.width(), image.height()}; picture.ptOffset = {18, 18}; picture.crColorKey = CLR_NONE;
-        picture.hbmpDragImage = image.toHBITMAP();
-        // On success the helper owns the picture; otherwise it is ours to delete.
-        if (picture.hbmpDragImage && FAILED(helper->InitializeFromBitmap(&picture, data))) DeleteObject(picture.hbmpDragImage);
-        helper->Release();
-    }
-    DWORD effect = DROPEFFECT_NONE; const auto window = reinterpret_cast<HWND>(source->window()->winId());
-    TaskbarHover hover;
-    const bool done = SUCCEEDED(SHDoDragDrop(window, data, nullptr, DROPEFFECT_COPY, &effect));
-    data->Release();
-    // The drag kept the release of the button for itself: the window is given it, or it would still think the button down.
-    POINT cursor{}; GetCursorPos(&cursor); ScreenToClient(window, &cursor);
-    PostMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(WORD(short(cursor.x)), WORD(short(cursor.y))));
-    return done;
-}
-}
-#endif
 bool startFileDrag(QWidget* source, const QList<QUrl>& urls) {
-    if (urls.isEmpty()) return false;
-#ifdef Q_OS_WIN
-    if (shellFileDrag(source, urls, dragCard(source, urls))) return true;
-#endif
-    auto* data = new QMimeData; data->setUrls(urls);
-    auto* drag = new QDrag(source); drag->setMimeData(data); drag->setPixmap(dragCard(source, urls)); drag->setHotSpot({18, 18});
-    // Copy-only native drag: no file contents in RAM, no move or source-row
-    // removal, including when the target asks for a move or the user cancels.
-    drag->exec(Qt::CopyAction, Qt::CopyAction);
-    drag->deleteLater(); return true;
+    return source && startWindowDrag(source->window()->windowHandle(),urls);
 }
 QStringList ClipListModel::mimeTypes() const { return {QStringLiteral("text/uri-list")}; }
 QMimeData* ClipListModel::mimeData(const QModelIndexList& indexes) const {
@@ -191,9 +64,11 @@ bool ClipRowDelegate::paintThumbnail(QPainter* painter, const QRectF& rect, cons
     const auto* preview = key.isEmpty() ? nullptr : m_cache->preview(key); const auto* meta = key.isEmpty() ? nullptr : m_cache->meta(key);
     if (!key.isEmpty() && !preview) m_cache->request(key, path);
     painter->save(); QPainterPath rounded; rounded.addRoundedRect(rect, radius, radius); painter->setClipPath(rounded); painter->fillRect(rect, tk::raised);
-    if (preview && !preview->image.isNull()) {
-        const auto size = QSizeF(preview->image.size()).scaled(rect.size(), Qt::KeepAspectRatio);
-        painter->setRenderHint(QPainter::SmoothPixmapTransform); painter->drawImage(QRectF(rect.center().x() - size.width() / 2, rect.center().y() - size.height() / 2, size.width(), size.height()), preview->image);
+    const auto* scrub=m_view->scrubFrame(key);
+    if (scrub || (preview && !preview->image.isNull())) {
+        const auto& picture=scrub?*scrub:preview->image;
+        const auto size = QSizeF(picture.size()).scaled(rect.size(), Qt::KeepAspectRatio);
+        painter->setRenderHint(QPainter::SmoothPixmapTransform); painter->drawImage(QRectF(rect.center().x() - size.width() / 2, rect.center().y() - size.height() / 2, size.width(), size.height()), picture);
     } else paintIcon(*painter, meta && meta->gaveUp() ? QStringLiteral("warn") : QStringLiteral("film"), QRectF(rect.center().x() - 8, rect.center().y() - 8, 16, 16), tk::text3);
     painter->setClipping(false);
     if (duration && meta && meta->durationMs > 0) {
@@ -205,6 +80,27 @@ bool ClipRowDelegate::paintThumbnail(QPainter* painter, const QRectF& rect, cons
 }
 
 LibraryRowDelegate::Layout LibraryRowDelegate::layout(const QRect& item) const {
+    if (m_dense) {
+        // The box to tick sits on the miniature, and what a row says after its name stands in columns.
+        Layout l; l.row = QRectF(item).adjusted(0, 1, 0, -1); l.compact = item.width() < 620; const double middle = l.row.center().y();
+        l.thumb = QRectF(l.row.left() + 10, middle - 22.5, 80, 45); l.check = QRectF(l.thumb.left() + 5, l.thumb.top() + 5, 18, 18); l.play = QRectF(l.thumb.center().x() - 14, middle - 14, 28, 28);
+        l.table = !m_images && item.width()>=tableMinimum;
+        l.time = QRectF(l.row.right() - (l.table?42:0) - denseEdge - denseTime, l.row.top(), denseTime, l.row.height()); l.size = QRectF(l.time.left() - denseGap - denseSize, l.row.top(), denseSize, l.row.height());
+        l.duration = QRectF(l.size.left() - denseGap - denseDuration, l.row.top(), denseDuration, l.row.height());
+        const double textRight = (l.compact || m_images ? l.size.left() : l.duration.left()) - denseGap;
+        l.text = QRectF(l.thumb.right() + 12, l.row.top(), std::max(0.0, textRight - l.thumb.right() - 12), l.row.height());
+        if (l.table) {
+            l.star=QRectF(l.row.right()-34,middle-10,20,20);
+            l.thumb.translate(30,0); l.play.translate(30,0);
+            l.check=QRectF(l.row.left()+11,middle-9,18,18);
+            l.format=QRectF(l.duration.left()-denseGap-denseFormat,l.row.top(),denseFormat,l.row.height());
+            l.game=QRectF(l.format.left()-denseGap-denseGame,l.row.top(),denseGame,l.row.height());
+            l.text.setLeft(l.thumb.right()+12);l.text.setRight(l.game.left()-denseGap);
+        }
+        l.more = QRectF(l.row.right() - denseEdge - 28, middle - 14, 28, 28); l.share = QRectF(l.more.left() - 32, middle - 14, 28, 28);
+        const double width = rowButtonWidth(QStringLiteral("Éditer")); l.edit = QRectF(l.share.left() - 4 - width, middle - 14, width, 28);
+        return l;
+    }
     Layout l; l.row = QRectF(item).adjusted(0, 0, 0, -2); l.compact = item.width() < 760; const double middle = l.row.center().y();
     l.check = QRectF(l.row.left() + 10, middle - 9, 18, 18); l.thumb = QRectF(l.check.right() + 14, middle - 36, 128, 72);
     l.play = QRectF(l.thumb.center().x() - 17, middle - 17, 34, 34);
@@ -215,12 +111,17 @@ LibraryRowDelegate::Layout LibraryRowDelegate::layout(const QRect& item) const {
     if (!l.compact) { const double width = rowButtonWidth(QStringLiteral("Éditer")); l.edit = QRectF(l.share.left() - 4 - width, middle - 14, width, 28); }
     return l;
 }
-QSize LibraryRowDelegate::sizeHint(const QStyleOptionViewItem&, const QModelIndex& index) const { return {200, index.data(ClipRole::Header).toBool() ? 40 : m_view->viewport()->width() < 760 ? 82 : 86}; }
+QSize LibraryRowDelegate::sizeHint(const QStyleOptionViewItem&, const QModelIndex& index) const {
+    if (m_dense) return {200, index.data(ClipRole::Header).toBool() ? 36 : 64};
+    return {200, index.data(ClipRole::Header).toBool() ? 40 : m_view->viewport()->width() < 760 ? 82 : 86};
+}
 QRect LibraryRowDelegate::nameRect(const QRect& row, const QModelIndex&) const { const auto l = layout(row); return QRectF(l.text.left() - 6, l.row.center().y() - 26, std::min(l.text.width(), 420.0), 30).toRect(); }
 ClipRowDelegate::Hit LibraryRowDelegate::hitTest(const QRect& row, const QModelIndex& index, const QPoint& position) const {
     if (index.data(ClipRole::Header).toBool()) return Nothing;
     const auto l = layout(row); const QPointF point(position);
-    if (l.check.adjusted(-8, -14, 8, 14).contains(point)) return Check;
+    if ((m_dense ? l.check.adjusted(-4, -4, 4, 4) : l.check.adjusted(-8, -14, 8, 14)).contains(point)) return Check;
+    if(l.table && l.star.adjusted(-5,-5,5,5).contains(point))return Favorite;
+    if(l.table)return l.play.contains(point)?Play:Nothing;
     if (l.play.contains(point)) return Play;
     if (l.more.contains(point)) return More;
     if (l.share.contains(point)) return Share;
@@ -230,11 +131,12 @@ ClipRowDelegate::Hit LibraryRowDelegate::hitTest(const QRect& row, const QModelI
 void LibraryRowDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const {
     painter->save(); painter->setRenderHint(QPainter::Antialiasing);
     if (index.data(ClipRole::Header).toBool()) {
-        const auto font = uiFont(12, QFont::Bold); const auto title = index.data(ClipRole::Name).toString(); const QRectF line(option.rect.left() + 10, option.rect.top() + 16, option.rect.width() - 20, 18);
+        const auto font = uiFont(12, QFont::Bold); const auto title = index.data(ClipRole::Name).toString(); const QRectF line(option.rect.left() + 10, option.rect.top() + (m_dense ? 11 : 16), option.rect.width() - 20, 18);
         painter->setFont(font); painter->setPen(tk::text2); painter->drawText(line, Qt::AlignVCenter | Qt::AlignLeft, title);
         painter->setFont(uiFont(12, QFont::DemiBold)); painter->setPen(tk::text3); painter->drawText(line.adjusted(QFontMetrics(font).horizontalAdvance(title) + 8, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft, index.data(ClipRole::Detail).toString());
         painter->restore(); return;
     }
+    if (m_dense) { paintDense(painter, option, index); painter->restore(); return; }
     const auto l = layout(option.rect); const bool selected = option.state & QStyle::State_Selected, hovered = option.state & QStyle::State_MouseOver;
     paintBackground(painter, l.row, option);
     if (selected || hovered || m_view->selectionModel()->hasSelection()) Toggle::paintBox(*painter, l.check, selected);
@@ -280,9 +182,200 @@ void LibraryRowDelegate::paint(QPainter* painter, const QStyleOptionViewItem& op
     }
     painter->restore();
 }
+// A row of the list with columns. The same things as the usual row, closer together.
+void LibraryRowDelegate::paintDense(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const {
+    const auto l = layout(option.rect); const bool selected = option.state & QStyle::State_Selected, hovered = option.state & QStyle::State_MouseOver; const double middle = l.row.center().y();
+    paintBackground(painter, l.row, option);
+    const bool known = paintThumbnail(painter, l.thumb, index, 5, false); const auto* meta = m_cache->meta(index.data(ClipRole::Key).toString()); const QPointF pointer(m_view->hoverPosition());
+    if (hovered && !(meta && meta->gaveUp())) {
+        const bool over = l.play.contains(pointer); painter->setPen(Qt::NoPen); auto disc = tk::window; disc.setAlpha(214); painter->setBrush(over ? accentBrush(l.play) : QBrush(disc)); painter->drawEllipse(l.play);
+        paintIcon(*painter, m_images ? QStringLiteral("expand") : QStringLiteral("play"), QRectF(l.play.center().x() - (m_images ? 7 : 6), l.play.center().y() - 7, 14, 14), over ? tk::onAccent : tk::text);
+    }
+    if(l.table){
+        Toggle::paintBox(*painter,l.check,selected);
+        auto draw=[&](QRectF area,QString value,QColor color,bool right=false,bool bold=false) {
+            painter->setPen(color); painter->setFont(uiFont(14,bold?QFont::DemiBold:QFont::Normal));
+            painter->drawText(area,Qt::AlignVCenter|(right?Qt::AlignRight:Qt::AlignLeft),
+                              painter->fontMetrics().elidedText(value,Qt::ElideRight,int(area.width())));
+        };
+        draw(l.text,index.data(ClipRole::Name).toString(),selected?tk::accent:tk::text,false,true);
+        const auto game=index.data(ClipRole::Game).toString();
+        auto badge=qvariant_cast<QIcon>(index.data(ClipRole::GameIcon));
+        if(!badge.isNull())badge.paint(painter,QRect(qRound(l.game.left()),qRound(middle)-11,22,22));
+        draw(l.game.adjusted(badge.isNull()?0:30,0,0,0),game,tk::text2);
+        if(meta && meta->gaveUp())draw(l.format,"Lecture impossible",tk::danger);
+        else if(meta){
+            draw(l.format,QStringLiteral("%1p  %2 ips").arg(meta->size.height()).arg(qRound(meta->fps)),tk::text2);
+            draw(l.duration,durationText(meta->durationMs),tk::text,true);
+        }
+        draw(l.size,formatBytes(index.data(ClipRole::Bytes).toLongLong()),tk::text,true);
+        draw(l.time,index.data(ClipRole::Detail).toString(),tk::text2,true);
+        const bool starred=index.data(ClipRole::Favorite).toBool();
+        paintIcon(*painter,starred?"starfill":"star",l.star,starred?tk::warn:l.star.contains(pointer)?tk::text:tk::text3);
+        return;
+    }
+    if (selected || m_view->selectionModel()->selectedRows().size() > 1 || (hovered && l.check.adjusted(-4, -4, 4, 4).contains(pointer))) Toggle::paintBox(*painter, l.check, selected);
+    const auto nameFont = uiFont(13, QFont::DemiBold); const QFontMetrics nameMetrics(nameFont); const bool favorite = index.data(ClipRole::Favorite).toBool(), fresh = index.data(ClipRole::Fresh).toBool();
+    const double extras = (favorite ? 20 : 0) + (fresh ? Tag::measure(QStringLiteral("Nouveau")).width() + 8 : 0);
+    const auto name = nameMetrics.elidedText(index.data(ClipRole::Name).toString(), Qt::ElideMiddle, int(std::max(0.0, l.text.width() - extras)));
+    painter->setFont(nameFont); painter->setPen(tk::text); painter->drawText(QRectF(l.text.left(), middle - 19, l.text.width(), 18), Qt::AlignVCenter | Qt::AlignLeft, name);
+    double x = l.text.left() + nameMetrics.horizontalAdvance(name) + 7;
+    if (favorite) { paintIcon(*painter, QStringLiteral("starfill"), QRectF(x, middle - 16, 13, 13), tk::warn); x += 20; }
+    if (fresh) { const auto size = Tag::measure(QStringLiteral("Nouveau")); Tag::paint(*painter, QRectF(x, middle - 20, size.width(), 20), QStringLiteral("Nouveau"), Tag::Info); }
+    const QRectF metaLine(l.text.left(), middle + 1, l.text.width(), 17); painter->setFont(uiFont(12));
+    if (meta && meta->gaveUp()) { painter->setPen(tk::danger); painter->drawText(metaLine, Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("Impossible de lire ce fichier")); }
+    else {
+        QStringList facts; if (m_showGame) facts.append(index.data(ClipRole::Game).toString());
+        if (meta && m_images) facts << QStringLiteral("%1 × %2").arg(meta->size.width()).arg(meta->size.height());
+        else if (meta) { facts << QStringLiteral("%1p").arg(meta->size.height()) << QStringLiteral("%1 FPS").arg(qRound(meta->fps)) << (meta->tracks == 0 ? QStringLiteral("sans son") : meta->tracks == 1 ? QStringLiteral("1 piste") : QStringLiteral("%1 pistes").arg(meta->tracks)); }
+        painter->setPen(tk::text2); const auto text = facts.join(QStringLiteral(" · ")); painter->drawText(metaLine, Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(painter->font()).elidedText(text, Qt::ElideRight, int(l.text.width())));
+        if (!known) { painter->setPen(Qt::NoPen); painter->setBrush(tk::raised); const double after = l.text.left() + (text.isEmpty() ? 0 : QFontMetrics(painter->font()).horizontalAdvance(text) + 10); painter->drawRoundedRect(QRectF(after, middle + 5, std::min(120.0, std::max(0.0, l.text.right() - after)), 10), 4, 4); }
+    }
+    if (hovered) {
+        if (!l.compact) paintRowButton(painter, l.edit, m_images ? QStringLiteral("crop") : QStringLiteral("cut"), QStringLiteral("Éditer"), l.edit.contains(pointer));
+        paintRowButton(painter, l.share, m_images ? QStringLiteral("copy") : QStringLiteral("share"), {}, l.share.contains(pointer)); paintRowButton(painter, l.more, QStringLiteral("more"), {}, l.more.contains(pointer));
+        return;
+    }
+    const auto font = uiFont(12); const QFontMetrics metrics(font); painter->setFont(font);
+    if (!l.compact && !m_images && meta && meta->durationMs > 0) { painter->setPen(tk::text2); painter->drawText(l.duration, Qt::AlignVCenter | Qt::AlignRight, durationText(meta->durationMs)); }
+    // The weight, with a tick before it when the clip passes in Discord as it is.
+    const auto bytes = formatBytes(index.data(ClipRole::Bytes).toLongLong()); painter->setPen(tk::text); painter->drawText(l.size, Qt::AlignVCenter | Qt::AlignRight, bytes);
+    if (!m_images && index.data(ClipRole::FitOk).toBool()) paintIcon(*painter, QStringLiteral("check"), QRectF(l.size.right() - metrics.horizontalAdvance(bytes) - 6 - 13, middle - 6.5, 13, 13), tk::accent);
+    painter->setPen(tk::text3); painter->drawText(l.time, Qt::AlignVCenter | Qt::AlignRight, index.data(ClipRole::Detail).toString());
+}
+
+LibraryGridDelegate::Layout LibraryGridDelegate::layout(const QRect& item) const {
+    Layout l; const int top = item.top() + 8;
+    l.thumb = QRectF(item.left() + 8, top, item.width() - 16, std::round((item.width() - 16) * 9 / 16.0));
+    l.check = QRectF(l.thumb.left() + 8, l.thumb.top() + 8, 18, 18); l.play = QRectF(l.thumb.center().x() - 22, l.thumb.center().y() - 22, 44, 44);
+    l.more = QRectF(l.thumb.right() - 8 - 28, l.thumb.top() + 8, 28, 28); l.share = QRectF(l.more.left() - 4 - 28, l.more.top(), 28, 28);
+    const double width = rowButtonWidth(QStringLiteral("Éditer")); l.edit = QRectF(l.share.left() - 4 - width, l.more.top(), width, 28);
+    l.name = QRectF(l.thumb.left(),l.thumb.bottom()+9,l.thumb.width(),23);l.facts = QRectF(l.name.left(),l.name.bottom()+1,l.name.width(),20);
+    return l;
+}
+QSize LibraryGridDelegate::sizeHint(const QStyleOptionViewItem&, const QModelIndex& index) const {
+    // A row holds what ends before its edge, and the view keeps the room of a scroll bar of the style, wider than the one drawn:
+    // the cards, and the title of a day, stop short of both.
+    const int width = std::min(m_view->viewport()->width(), m_view->contentsRect().width() - m_view->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, m_view->verticalScrollBar())) - 2;
+    if (index.data(ClipRole::Header).toBool()) return {width, 40};
+    const int cell = width / columns(width); return {cell, int(std::round((cell - 16) * 9 / 16.0)) + 8 + 9 + 23 + 1 + 20 + 10};
+}
+QRect LibraryGridDelegate::nameRect(const QRect& row, const QModelIndex&) const { const auto l = layout(row); return QRectF(l.name.left() - 6, l.name.top() - 6, l.name.width() + 8, 30).toRect(); }
+ClipRowDelegate::Hit LibraryGridDelegate::hitTest(const QRect& row, const QModelIndex& index, const QPoint& position) const {
+    if (index.data(ClipRole::Header).toBool()) return Nothing;
+    const auto l = layout(row); const QPointF point(position);
+    if(l.name.contains(point) && point.x()>l.name.right()-28)return Favorite;
+    if (l.check.adjusted(-6, -6, 6, 6).contains(point)) return Check;
+    if (l.more.contains(point)) return More;
+    if (l.share.contains(point)) return Share;
+    if (l.edit.contains(point)) return Edit;
+    if (l.play.contains(point)) return Play;
+    return Nothing;
+}
+void LibraryGridDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const {
+    painter->save(); painter->setRenderHint(QPainter::Antialiasing);
+    if (index.data(ClipRole::Header).toBool()) {
+        const auto title = index.data(ClipRole::Name).toString();
+        const auto count = index.data(ClipRole::Detail).toString();
+        const QRectF line(option.rect.left()+8,option.rect.top()+4,option.rect.width()-16,32);
+        painter->setFont(uiFont(18,QFont::DemiBold)); painter->setPen(tk::text);
+        painter->drawText(line,Qt::AlignVCenter|Qt::AlignLeft,title);
+        const int offset=painter->fontMetrics().horizontalAdvance(title)+14;
+        painter->setFont(uiFont(14));painter->setPen(tk::text2);
+        painter->drawText(line.adjusted(offset,0,0,0),Qt::AlignVCenter|Qt::AlignLeft,count);
+        const int edge=offset+painter->fontMetrics().horizontalAdvance(count)+14;
+        painter->fillRect(QRectF(line.left()+edge,line.center().y(),std::max(0.,line.width()-edge),1),tk::line);
+        painter->restore(); return;
+    }
+    const auto l = layout(option.rect); const bool selected = option.state & QStyle::State_Selected, hovered = option.state & QStyle::State_MouseOver;
+    const auto* meta = m_cache->meta(index.data(ClipRole::Key).toString()); const QPointF pointer(m_view->hoverPosition());
+    paintThumbnail(painter,l.thumb,index,12,!hovered);
+    if (hovered) {
+        // Hovered, the picture steps back and offers what can be done with the clip. Nothing is decoded before a click.
+        QPainterPath rounded; rounded.addRoundedRect(l.thumb, 12, 12); auto veil = tk::window; veil.setAlpha(65); painter->fillPath(rounded, veil);
+        if (!(meta && meta->gaveUp())) {
+            const bool over = l.play.contains(pointer); painter->setPen(Qt::NoPen); painter->setBrush(over ? accentBrush(l.play) : QBrush(tk::text)); painter->drawEllipse(l.play);
+            paintIcon(*painter, m_images ? QStringLiteral("expand") : QStringLiteral("play"), QRectF(l.play.center().x() - (m_images ? 8 : 7), l.play.center().y() - 8, 16, 16), over ? tk::onAccent : tk::window);
+        }
+        paintRowButton(painter, l.edit, m_images ? QStringLiteral("crop") : QStringLiteral("cut"), QStringLiteral("Éditer"), l.edit.contains(pointer));
+        paintRowButton(painter, l.share, m_images ? QStringLiteral("copy") : QStringLiteral("share"), {}, l.share.contains(pointer)); paintRowButton(painter, l.more, QStringLiteral("more"), {}, l.more.contains(pointer));
+    }
+    if(selected)Toggle::paintBox(*painter,l.check,true);
+    else {painter->setBrush(QColor(13,17,21,155));painter->setPen(QColor(255,255,255,150));painter->drawRoundedRect(l.check,6,6);}
+    if (selected) { painter->setPen(QPen(tk::accent, 2)); painter->setBrush(Qt::NoBrush); painter->drawRoundedRect(l.thumb.adjusted(-2,-2,2,2), 14, 14); }
+    if (m_view->keyboardFocus() && m_view->hasFocus() && m_view->currentIndex() == option.index) { painter->setPen(QPen(tk::info, 2)); painter->setBrush(Qt::NoBrush); painter->drawRoundedRect(l.thumb.adjusted(-3, -3, 3, 3), 10, 10); }
+    const bool favorite=index.data(ClipRole::Favorite).toBool();
+    painter->setFont(uiFont(16,QFont::DemiBold));painter->setPen(selected?tk::accent:tk::text);
+    painter->drawText(l.name.adjusted(0,0,-28,0),Qt::AlignVCenter|Qt::AlignLeft,
+        painter->fontMetrics().elidedText(index.data(ClipRole::Name).toString(),Qt::ElideRight,int(l.name.width())-30));
+    paintIcon(*painter,favorite?"starfill":"star",QRectF(l.name.right()-21,l.name.center().y()-9,18,18),favorite?tk::warn:tk::text3);
+    const auto detail=index.data(ClipRole::Detail).toString();
+    const auto game=index.data(ClipRole::Game).toString();
+    const bool failed=meta && meta->gaveUp();
+    painter->setFont(uiFont(14));painter->setPen(failed?tk::danger:tk::text2);
+    const auto info=failed?QStringLiteral("Impossible de lire ce fichier"):m_showGame&&!game.isEmpty()?game+"  ·  "+detail:detail;
+    painter->drawText(l.facts,Qt::AlignVCenter|Qt::AlignLeft,painter->fontMetrics().elidedText(info,Qt::ElideMiddle,int(l.facts.width())));
+    painter->restore();
+}
 
 
+// A stationary pointer never schedules a second read. Only one short-lived decoder per list.
+class HoverFrames final:public QObject {
+public:
+    QTimer settle;
+    QFutureWatcher<QImage> pending;
+    std::shared_ptr<std::atomic_bool> stop;
+    ClipListView* list;
+    QString key,path,shown,job;int slot=-1,busy=-1;
+    QImage frame;
+    explicit HoverFrames(ClipListView* owner):QObject(owner),list(owner) {
+        settle.setSingleShot(true);
+        connect(&settle,&QTimer::timeout,this,[this]{
+            if(key.isEmpty()||!list->isVisible()||pending.isRunning()||busy!=-1)return;
+            job=key;busy=slot;
+            auto cancel=stop=std::make_shared<std::atomic_bool>(false);
+            pending.setFuture(QtConcurrent::run([file=path,n=slot,cancel]{
+                try{
+                    if(cancel->load())return QImage();
+                    ClipReader reader(file,false);reader.setFrameOutput({{352,198},{},true});
+                    const auto t=reader.info().durationMs*(n*2+1)/48;
+                    reader.seek(t);reader.readUntil(t+1,*cancel,true,-1,t);
+                    if(!cancel->load())return reader.frameAt(t);
+                }catch(...){}
+                return QImage();
+            }));
+        });
+        connect(&pending,&QFutureWatcher<QImage>::finished,this,[this]{
+            const int last=busy;busy=-1;
+            if(key.isEmpty()||!list->isVisible())return;
+            if(job==key&&!stop->load()){
+                shown=key;frame=pending.result();list->viewport()->update();
+                if(last==slot)return;
+            }
+            if(!settle.isActive())settle.start(60);
+        });
+    }
+    void reset() {
+        if(stop)*stop=true;
+        settle.stop();slot=-1;key.clear();shown.clear();frame={};
+    }
+    ~HoverFrames() override{reset();}
+    void point(QModelIndex index,QRectF box,QPoint pos){
+        if(!index.isValid()||box.isEmpty()||!box.contains(pos)||index.data(ClipRole::Header).toBool()){reset();return;}
+        auto next=index.data(ClipRole::Key).toString();bool first=next!=key;
+        if(first){reset();key=next;path=index.data(ClipRole::ThumbPath).toString();}
+        int n=std::clamp(int(24*(pos.x()-box.x())/box.width()),0,23);
+        if(n==slot)return;
+        slot=n;if(!settle.isActive())settle.start(first?230:85);
+    }
+};
+const QImage* ClipListView::scrubFrame(const QString& key) const {
+    return m_scrub->shown==key&&!m_scrub->frame.isNull()?&m_scrub->frame:nullptr;
+}
 ClipListView::ClipListView(QWidget* parent) : QListView(parent), m_model(new ClipListModel(this)) {
+    m_scrub=new HoverFrames(this);
+    connect(m_model,&QAbstractItemModel::modelAboutToBeReset,this,[this]{m_scrub->reset();});
+    connect(verticalScrollBar(),&QScrollBar::valueChanged,this,[this]{m_scrub->reset();});
     setModel(m_model); setFrameShape(QFrame::NoFrame); setSelectionMode(QAbstractItemView::ExtendedSelection); setEditTriggers(QAbstractItemView::NoEditTriggers);
     setVerticalScrollMode(QAbstractItemView::ScrollPerPixel); setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); verticalScrollBar()->setSingleStep(28);
     setMouseTracking(true); viewport()->setAttribute(Qt::WA_Hover); setUniformItemSizes(false); setResizeMode(QListView::Adjust);
@@ -291,6 +384,9 @@ ClipListView::ClipListView(QWidget* parent) : QListView(parent), m_model(new Cli
     connect(selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] { viewport()->update(); });
 }
 void ClipListView::setRowDelegate(ClipRowDelegate* delegate) { m_rows = delegate; setItemDelegate(delegate); }
+void ClipListView::setGrid(bool grid) { finishRename(false); setFlow(grid ? QListView::LeftToRight : QListView::TopToBottom); setWrapping(grid); setResizeMode(QListView::Adjust); scheduleDelayedItemsLayout(); }
+// The cards are as wide as the width allows: when it changes, the bar that scrolls them appearing included, they are laid out again.
+void ClipListView::resizeEvent(QResizeEvent* event) { QListView::resizeEvent(event); if (isWrapping()) scheduleDelayedItemsLayout(); }
 int ClipListView::rowOf(const QString& path) const { for (int row = 0; row < m_model->rowCount(); ++row) if (m_model->index(row, 0).data(ClipRole::Path).toString() == path) return row; return -1; }
 QStringList ClipListView::selectedPaths() const {
     auto rows = selectionModel()->selectedRows(); std::sort(rows.begin(), rows.end(), [](const auto& left, const auto& right) { return left.row() < right.row(); });
@@ -311,7 +407,7 @@ ClipRowDelegate::Hit ClipListView::hitAt(const QPoint& position, QModelIndex* fo
     return index.isValid() && m_rows ? m_rows->hitTest(visualRect(index), index, position) : ClipRowDelegate::Nothing;
 }
 void ClipListView::mousePressEvent(QMouseEvent* event) {
-    m_keyboard = false; finishRename(true);
+    m_scrub->reset();m_keyboard = false; finishRename(true);
     QModelIndex index; const auto hit = event->button() == Qt::LeftButton ? hitAt(event->position().toPoint(), &index) : ClipRowDelegate::Nothing;
     if (hit == ClipRowDelegate::Nothing) { m_pressed = hit; QListView::mousePressEvent(event); return; }
     m_pressed = hit; m_pressedIndex = index; setFocus(Qt::MouseFocusReason);
@@ -324,21 +420,23 @@ void ClipListView::mousePressEvent(QMouseEvent* event) {
 void ClipListView::mouseReleaseEvent(QMouseEvent* event) {
     if (m_pressed == ClipRowDelegate::Nothing) { QListView::mouseReleaseEvent(event); return; }
     QModelIndex index; const auto hit = hitAt(event->position().toPoint(), &index); const auto pressed = m_pressed; m_pressed = ClipRowDelegate::Nothing;
-    if (pressed == ClipRowDelegate::Play) { QListView::mouseReleaseEvent(event); if (event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)) return; }
+    if (pressed == ClipRowDelegate::Play) { QListView::mouseReleaseEvent(event);return; }
     if (hit != pressed || index != m_pressedIndex || pressed == ClipRowDelegate::Check) return;
     const auto path = pathAt(index);
     if (pressed == ClipRowDelegate::Edit) emit openRequested(path); else emit actionRequested(pressed, path, event->globalPosition().toPoint());
 }
 void ClipListView::mouseMoveEvent(QMouseEvent* event) {
     const auto before = indexAt(m_hover); m_hover = event->position().toPoint(); const auto after = indexAt(m_hover);
+    if(m_rows&&event->buttons()==Qt::NoButton)m_scrub->point(after,m_rows->scrubBox(visualRect(after)),m_hover);
+    else m_scrub->reset();
     if (before.isValid()) update(before);
     if (after.isValid()) update(after);
     if (m_pressed == ClipRowDelegate::Nothing || m_pressed == ClipRowDelegate::Play) QListView::mouseMoveEvent(event);
 }
-void ClipListView::leaveEvent(QEvent* event) { const auto before = indexAt(m_hover); m_hover = {-1, -1}; if (before.isValid()) update(before); QListView::leaveEvent(event); }
+void ClipListView::leaveEvent(QEvent* event) { m_scrub->reset(); const auto before = indexAt(m_hover); m_hover = {-1, -1}; if (before.isValid()) update(before); QListView::leaveEvent(event); }
 void ClipListView::mouseDoubleClickEvent(QMouseEvent* event) {
     QModelIndex index; const auto hit = hitAt(event->position().toPoint(), &index);
-    if (event->button() == Qt::LeftButton && index.isValid() && hit == ClipRowDelegate::Nothing && !index.data(ClipRole::Header).toBool()) emit openRequested(pathAt(index));
+    if (event->button() == Qt::LeftButton && index.isValid() && (hit == ClipRowDelegate::Nothing||hit==ClipRowDelegate::Play) && !index.data(ClipRole::Header).toBool()) emit openRequested(pathAt(index));
 }
 void ClipListView::keyPressEvent(QKeyEvent* event) {
     m_keyboard = true;
@@ -355,7 +453,7 @@ void ClipListView::startDrag(Qt::DropActions supportedActions) {
     const auto requested = selectedPaths(); const auto urls = existingFileUrls(requested);
     if (urls.isEmpty()) { emit fileDragUnavailable(); return; }
     emit fileDragStarted(int(urls.size()), std::max(0, int(requested.size() - urls.size())));
-    startFileDrag(this, urls);
+    m_fileDrag(this, urls);
 }
 void ClipListView::beginRename(const QString& path) {
     finishRename(false); const int row = rowOf(path); if (row < 0 || !m_rows) return;

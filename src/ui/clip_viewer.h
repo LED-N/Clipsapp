@@ -10,6 +10,7 @@ namespace clipsapp {
 class Button;
 class ElideLabel;
 class VideoSurface;
+class WindowCover;
 // Shows a clip on the whole screen, to watch it or to show it to someone without sending it.
 // Images come from the player at the size of the screen, so each pixel drawn is a decoded one.
 class ClipViewer final : public QWidget {
@@ -45,6 +46,7 @@ protected:
     void closeEvent(QCloseEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     bool event(QEvent* event) override;
+    bool focusNextPrevChild(bool next) override;
 private:
     QSize deviceSize() const;
     void keepAwake(bool awake);
@@ -59,7 +61,7 @@ private:
     void applyVolume();
     void placeSurface();
     ClipPlayer m_player;
-    QWidget* m_owner; QStringList m_playlist; int m_index = -1;
+    QWidget* m_owner; WindowCover* m_cover; QStringList m_playlist; int m_index = -1;
     std::optional<ClipEdit> m_edit; ClipEdit m_current; qint64 m_start = -1; bool m_ready = false, m_open = false, m_awake = false;
     QImage m_image; qint64 m_imageKey = 0; QString m_message;
     QTimer m_hide; int m_volume = 100, m_wheel = 0; bool m_muted = false; TrackMix m_mix; std::function<TrackMix(const QString&)> m_mixFor;

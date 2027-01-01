@@ -1,4 +1,12 @@
+#include "core/variant.h"
 #include <QtTest>
+#ifdef Q_OS_WIN
+#include "platform/windows_monitors.h"
+#endif
+#include "core/capture_pace.h"
+#include "capture/frame_retry.h"
+#include "capture/frame_queue.h"
+#include "core/diagnostic.h"
 #include <QDate>
 #include <QDir>
 #include <QFile>
@@ -21,21 +29,181 @@
 #include "platform/game_detection.h"
 #include "platform/login_start.h"
 #include "platform/uninstall.h"
-#include <QScopeGuard>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QUuid>
 
 using namespace clipsapp;
+#ifdef Q_OS_WIN
+namespace {
+// A distinct mock Run key per test. Never touch the real autostart key or
+// another test's values, even when separate builds run concurrently.
+struct LoginFixture {
+    const QString key = "Clipsapp-tests-" + QUuid::createUuid().toString(QUuid::Id128);
+    const QString location = "HKEY_CURRENT_USER\\Software\\" + key + "\\Run";
+    ~LoginFixture() { QSettings("HKEY_CURRENT_USER\\Software", QSettings::NativeFormat).remove(key); }
+};
+}
+#endif
 class CoreTests final : public QObject {
     Q_OBJECT
 private slots:
+    void frameQueueBoundsMemoryAndDrainsInOrder() {
+        FrameQueue<int> queue;
+        int first = 1, second = 2, third = 3, item = 0;
+        QVERIFY(queue.push(first));
+        QVERIFY(queue.push(second));
+        QVERIFY(queue.push(third));
+        QCOMPARE(third, 1);
+        queue.finish();
+        QVERIFY(!queue.push(first));
+        QVERIFY(queue.take(item)); QCOMPARE(item, 2);
+        QVERIFY(queue.take(item)); QCOMPARE(item, 3);
+        QVERIFY(!queue.take(item));
+        CapturePace before, after;
+        after.queued = 130; after.queueUs = 1300; after.queueLate = 1;
+        after.queueDrops = 3; after.sourceMisses = 2; after.lost = 5;
+        before.merge(after);
+        QCOMPARE(before.queued,130); QCOMPARE(before.queueUs,1300);
+        QCOMPARE(before.queueLate,1); QCOMPARE(before.queueDrops,3); QCOMPARE(before.sourceMisses,2);
+        QVERIFY(paceVerdict(before).contains("file vidéo"));
+    }
+    void frameRetryOnlyWaitsWithHeadroom() {
+        FrameRetry disabled(144, false), low(30, true), trial(144, true);
+        FrameRetry sixty(60, true);
+        for (int i=0; i<3; ++i) sixty.submitted(true,false,2000);
+        QCOMPARE(sixty.waitUs(200),350);
+        sixty.completed(false,600);
+        QCOMPARE(sixty.waitUs(100),0);
+        for (auto* controller : {&disabled, &low, &trial}) {
+            QCOMPARE(controller->waitUs(0),0);
+            for (int i=0; i<3; ++i) controller->submitted(true,false,1200);
+        }
+        QCOMPARE(disabled.waitUs(0),0); QCOMPARE(low.waitUs(0),0);
+        QCOMPARE(trial.waitUs(200),350); QCOMPARE(trial.waitUs(700),150);
+        QCOMPARE(trial.waitUs(850),0);
+        trial.completed(false,600);
+        for (int i=0; i<7; ++i) { trial.submitted(true,false,800); QCOMPARE(trial.waitUs(0),0); }
+        trial.submitted(true,false,800); QCOMPARE(trial.waitUs(0),350);
+        trial.submitted(true,true,800);
+        for (int i=0; i<29; ++i) { trial.submitted(true,false,1000); QCOMPARE(trial.waitUs(0),0); }
+        trial.submitted(true,false,1000); QCOMPARE(trial.waitUs(0),350);
+        trial.submitted(true,false,6000); QCOMPARE(trial.waitUs(0),0);
+    }
+    void distinguishesRepeatedImagesFromMissedDeadlines() {
+        CapturePace pace;
+        for (int i=0; i<144; ++i) pace.add(144,0,20,50,5,0,i%6==5);
+        QCOMPARE(pace.fps(144),144.);
+        QCOMPARE(pace.freshFps(144),120.);
+        QCOMPARE(pace.lost,0);
+        QVERIFY(paceVerdict(pace).isEmpty());
+        // A high cost that lost nothing must not outweigh an actual late wake.
+        pace.add(144,0,0,9500,0,0,false);
+        CapturePace late;
+        late.add(144,18000,0,0,0,2,false);
+        pace.merge(late);
+        QVERIFY(paceVerdict(pace).contains("réveillé"));
+        QCOMPARE(pace.missed[CapturePace::Wake],2);
+        QCOMPARE(pace.missed[CapturePace::Encode],0);
+        CapturePace rare; rare.images = 9999; rare.lost = 1;
+        QVERIFY(paceSummary(rare).contains("0,010 %"));
+    }
+    void videoPagesStayReadableAfterRotationAndClear() {
+        VideoPages pages;
+        ReplayBuffer buffer(60000000, 32000000);
+        QList<QByteArray> expected;
+        for (int i=0; i<38; ++i) {
+            EncodedPacket packet;
+            packet.ptsUs = packet.dtsUs = i*10000;
+            packet.durationUs = 10000; packet.keyframe = i == 0;
+            const QByteArray bytes(i == 12 ? 540000 : i == 14 ? 1048576 : i == 16 ? 1048577 : 100003 + i*2001, char(i+1));
+            pages.store(packet,bytes.constData(),int(bytes.size()));
+            QCOMPARE(packet.bytes(),bytes.size());
+            if (i==16) QVERIFY(!packet.file); else QVERIFY(packet.file);
+            buffer.push(packet); expected.append(bytes);
+        }
+        auto pinned = buffer;
+        pages.clear(); buffer.clear();
+        const auto snapshot = pinned.snapshot();
+        QCOMPARE(snapshot.packets.size(),expected.size());
+        for (int i=0; i<expected.size(); ++i) {
+            const auto& packet = snapshot.packets.at(i);
+            QByteArray destination(packet.bytes(),Qt::Uninitialized);
+            packet.copyTo(destination.data());
+            QCOMPARE(destination,expected.at(i));
+            QCOMPARE(packet.payload(),expected.at(i));
+        }
+    }
+    // The bookmarks keep a shortcut of their own; a trial copy starts from the settings of Clipsapp.
+    void bookmarksKeepTheirOwnShortcutAndATrialCopyStartsFromTheSettingsOfClipsapp() {
+        QVERIFY(!lab()); QCOMPARE(appName(), QStringLiteral("Clipsapp")); QCOMPARE(appKey(), QStringLiteral("Clipsapp"));
+        auto config = AppConfig::defaults(); QVERIFY2(config.validationErrors().isEmpty(), qPrintable(config.validationErrors().join(QLatin1Char(' '))));
+        // A key another action already has cannot set bookmarks too.
+        config.bookmarkHotkey = config.recordHotkey; QVERIFY(!config.validationErrors().isEmpty()); config.bookmarkHotkey = "Ctrl+Alt+F8"; QVERIFY(config.validationErrors().isEmpty());
+        auto json = config.toJson(); QCOMPARE(json.value("bookmarks").toObject().value("hotkey").toString(), QStringLiteral("Ctrl+Alt+F8"));
+        // Settings that never heard of bookmarks give them the first of their keys that is free.
+        json.remove("bookmarks"); auto recording = json.value("recording").toObject(); recording.insert("hotkey", "Ctrl+Alt+F8"); json.insert("recording", recording);
+        AppConfig read; QString error; QVERIFY2(AppConfig::fromJson(json, read, error), qPrintable(error)); QCOMPARE(read.bookmarkHotkey, QStringLiteral("Ctrl+Alt+F7"));
+        // A folder of settings that has none takes those of another, without what ties a copy to the system.
+        QTemporaryDir from, to; QVERIFY(from.isValid() && to.isValid());
+        config.launchAtLogin = true; config.startMenuShortcut = true; config.autoReplay = "launch"; config.playbackVolume = 37; QVERIFY2(ConfigStore(from.path()).save(config, error), qPrintable(error));
+        { QFile tags(QDir(from.path()).filePath("library-tags.json")); QVERIFY(tags.open(QIODevice::WriteOnly)); tags.write("{}"); }
+        QVERIFY(seedSettings(from.path(), to.path())); QVERIFY(QFile::exists(QDir(to.path()).filePath("library-tags.json")));
+        AppConfig seeded; QVERIFY2(ConfigStore(to.path()).load(seeded, error), qPrintable(error));
+        QCOMPARE(seeded.playbackVolume, 37); QVERIFY(!seeded.launchAtLogin); QVERIFY(!seeded.startMenuShortcut); QCOMPARE(seeded.autoReplay, QStringLiteral("off"));
+        // Once it has its own, they are left alone; and nothing is made up where there is nothing to take.
+        QVERIFY(!seedSettings(from.path(), to.path())); QTemporaryDir empty, fresh; QVERIFY(!seedSettings(empty.path(), fresh.path())); QVERIFY(!QFile::exists(ConfigStore(fresh.path()).filePath()));
+    }
+    void gameProductNamesKeepTheirLastCharacter() {
+        const wchar_t raw[] = {L'X', L'2'};
+        QCOMPARE(versionProductName(raw, 2), QString("X2"));
+        QCOMPARE(versionProductName(raw, 1), QString("X"));
+        QCOMPARE(versionProductName(L"X2", 3), QString("X2"));
+        QCOMPARE(versionProductName(L"X2\0other", 8), QString("X2"));
+        QCOMPARE(versionProductName(L"Jeu \u00c9", 5), QStringLiteral("Jeu \u00c9"));
+        QVERIFY(versionProductName(nullptr, 0).isEmpty());
+        const auto product = versionProductName(L"Escape From Tarkov", 18);
+        QCOMPARE(product, QString("Escape From Tarkov"));
+        QCOMPARE(gameNameFromApplication("E:/Games/Escape from Tarkov/EscapeFromTarkov.exe", {}, product), QString("Escape from Tarkov"));
+        QCOMPARE(gameNameFromApplication("D:/Games/Other/Game.exe", {}, product), product);
+        QCOMPARE(gameNameFromApplication("D:/Games/game name/game.exe", {}, "Game Name"), QString("Game Name"));
+    }
     void gameIdentityUsesLocalNamesAndSafeWindowsFolders() {
         QCOMPARE(gameNameFromApplication("D:/Steam/steamapps/common/ARC Raiders/Game/Binaries/Win64/Game-Win64-Shipping.exe", "Unreal", "UE5Game"), QString("ARC Raiders"));
         QCOMPARE(gameNameFromApplication("D:/Games/Custom.exe", "Ma partie · DX12", "Unreal Engine"), QString("Ma partie"));
         QVERIFY(gameNameFromApplication("C:/Discord/Discord.exe", "Discord").isEmpty());
+        // The programs that made folders of their own in a library of clips are no games; nor are browsers under another name.
+        for (const auto* program : {"C:/Program Files/Notepad++/notepad++.exe", "C:/Users/x/AppData/Local/AnthropicClaude/claude.exe", "C:/Users/x/AppData/Local/imput/Helium/Application/chrome.exe", "C:/Windows/SystemSettings.exe", "C:/Riot Games/Riot Client/UX/RiotClientUx.exe"})
+            QVERIFY2(gameNameFromApplication(program, "Fenêtre", "Produit").isEmpty(), program);
+        // The marks of a publisher and a colon never reach a folder; a game in Java is named by its window.
+        QCOMPARE(gameNameFromApplication("D:/Games/FC27.exe", "", QString::fromUtf8("EA SPORTS FC\u2122 27")), QString("EA SPORTS FC 27"));
+        QCOMPARE(gameNameFromApplication("D:/Games/ark.exe", "ARK: Survival Ascended", ""), QString("ARK Survival Ascended"));
+        QCOMPARE(gameNameFromApplication("C:/Program Files (x86)/Minecraft Launcher/runtime/java-runtime-delta/bin/javaw.exe", "Minecraft* 1.21.4 - Multiplayer (3rd-party Server)", "OpenJDK Platform binary"), QString("Minecraft"));
+        QCOMPARE(cleanGameName(QString::fromUtf8("Tom Clancy's Rainbow Six\u00AE Siege")), QString("Tom Clancy's Rainbow Six Siege")); QCOMPARE(cleanGameName("  Dead   by Daylight "), QString("Dead by Daylight"));
+        QCOMPARE(gameKey("ARK_ Survival Ascended"), gameKey("ARK: Survival ascended")); QVERIFY(gameKey("ARC Raiders") != gameKey("ARK Raiders")); QVERIFY(gameKey("::: ").isEmpty());
+        // A program is followed from one update to the next: the folder of a version does not count, the others do.
+        QCOMPARE(programKey("C:\\Program Files\\Roblox\\Versions\\version-2c6fd5e09aaf4cfa\\RobloxPlayerBeta.exe"), programKey("c:/program files/roblox/versions/version-8d7a1009c17e4ff8/RobloxPlayerBeta.exe"));
+        QCOMPARE(programKey("D:/Games/Launcher/app-1.0.9269/Game.exe"), programKey("D:/Games/Launcher/app-1.0.9301/Game.exe")); QCOMPARE(programKey("D:/Jeu/1.21.4/jeu.exe"), programKey("D:/Jeu/1.22/jeu.exe"));
+        QVERIFY(programKey("D:/Steam/steamapps/common/Half-Life 2/hl2.exe") != programKey("D:/Steam/steamapps/common/Portal 2/hl2.exe")); QVERIFY(programKey("D:/Jeu/2077/jeu.exe") != programKey("D:/Jeu/2078/jeu.exe"));
+        QCOMPARE(programKey("D:/Jeu/version-12ab/"), QString("d:/jeu/version-12ab"));
+        // Where and how a program is installed says it is a game; a launcher or an overlay beside one is not.
+        for (const auto* game : {"E:/SteamLibrary/steamapps/common/Dead by Daylight/DeadByDaylight.exe", "E:/Epic Games/Fortnite/FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe", "C:/XboxGames/Forza Horizon 5/Content/ForzaHorizon5.exe", "C:/Riot Games/VALORANT/live/VALORANT.exe",
+                                 "D:/Ailleurs/Jeu/Binaries/Win64/Jeu-Win64-Shipping.exe", "C:/Program Files/Roblox/Versions/version-2c6f/RobloxPlayerBeta.exe", "C:/Program Files (x86)/Minecraft Launcher/runtime/java-runtime-delta/bin/javaw.exe"})
+            QVERIFY2(installedAsGame(game), game);
+        for (const auto* other : {"C:/Program Files/Notepad++/notepad++.exe", "C:/Program Files/Epic Games/Launcher/Portal/Binaries/Win64/EpicGamesLauncher.exe", "C:/Program Files (x86)/Epic Games/Epic Online Services/EOSOverlayRenderer-Win64-Shipping.exe",
+                                  "E:/Epic Games/Fortnite/FortniteGame/Binaries/Win64/FortniteLauncher.exe", "E:/Epic Games/Fortnite/FortniteGame/Binaries/Win64/UnrealEditorFortnite-Win64-Shipping.exe", "C:/Rockstar Games/Launcher/Launcher.exe", "D:/Outils/Montage.exe"})
+            QVERIFY2(!installedAsGame(other), other);
+        // The manifest of Steam names the game of its own folder, and of no other.
+        const QString manifest = QString::fromUtf8("\"AppState\"\n{\n\t\"appid\"\t\t\"730\"\n\t\"name\"\t\t\"Counter-Strike 2\"\n\t\"StateFlags\"\t\t\"4\"\n\t\"installdir\"\t\t\"Counter-Strike Global Offensive\"\n}\n");
+        QCOMPARE(steamManifestName(manifest, "counter-strike global offensive"), QString("Counter-Strike 2")); QVERIFY(steamManifestName(manifest, "Portal 2").isEmpty()); QVERIFY(steamManifestName("", "Portal 2").isEmpty());
         QCOMPARE(safeGameFolder("../ARC: Raiders. "), QString(".._ARC_ Raiders")); QCOMPARE(safeGameFolder("CON"), QString("_CON")); QCOMPARE(safeGameFolder(".."), QString("Clips"));
         auto config = AppConfig::defaults(); config.profiles.first().gameName = "ARC Raiders"; config.profiles.first().detectGame = false;
-        AppConfig loaded; QString error; QVERIFY(AppConfig::fromJson(config.toJson(), loaded, error)); QVERIFY(loaded.profiles.first().gameName.isEmpty()); QVERIFY(loaded.profiles.first().detectGame);
+        AppConfig loaded; QString error;
+        auto legacy = config.toJson(); legacy.remove("gameFilingVersion");
+        QVERIFY(AppConfig::fromJson(legacy, loaded, error));
+        QVERIFY(loaded.profiles.first().gameName.isEmpty()); QVERIFY(loaded.profiles.first().detectGame);
+        QVERIFY(AppConfig::fromJson(config.toJson(), loaded, error));
+        QCOMPARE(loaded.profiles.first().gameName,QString("ARC Raiders")); QVERIFY(!loaded.profiles.first().detectGame);
     }
     void manualLibraryClassificationSurvivesRestartWithoutChangingTheClip() {
         QTemporaryDir directory; const auto clip = directory.filePath("import.mp4"); QFile file(clip); QVERIFY(file.open(QIODevice::WriteOnly)); file.write("original"); file.close();
@@ -67,6 +235,10 @@ private slots:
         LibraryLabels earlier(path); QVERIFY(earlier.load(error)); QCOMPARE(earlier.gameFor("c:/clips/a.mp4", {}), QString("Valorant")); QVERIFY(!earlier.isFavorite("c:/clips/a.mp4"));
     }
     void sizesLimitsAndDateGroupsReadTheWayTheInterfaceWritesThem() {
+        QCOMPARE(formatBytes(953),QStringLiteral("953 o"));
+        QCOMPARE(formatBytes(32900),QStringLiteral("32,9 ko"));
+        QCOMPARE(formatBytes(312300),QStringLiteral("312 ko"));
+        QCOMPARE(formatBytes(999999),QStringLiteral("1,0 Mo"));
         QCOMPARE(formatBytes(15800000), QStringLiteral("15,8 Mo")); QCOMPARE(formatBytes(188000000), QStringLiteral("188 Mo")); QCOMPARE(formatBytes(14200000000LL), QStringLiteral("14,2 Go"));
         QCOMPARE(formatLimit(20000000), QStringLiteral("20 Mo")); QCOMPARE(formatLimit(1000000000), QStringLiteral("1 Go")); QCOMPARE(formatLimit(12500000), QStringLiteral("12,5 Mo"));
         const QDate today(2026, 10, 12);
@@ -97,6 +269,36 @@ private slots:
         QVERIFY(!reloaded.load(error)); QVERIFY(!reloaded.setGames(clips, "Autre", error));
         QVERIFY(corrupt.open(QIODevice::ReadOnly)); QCOMPARE(corrupt.readAll(), QByteArray("broken"));
     }
+    void classifiedFilesGoToTheFolderOfTheirGameAndRememberWhereTheyCameFrom() {
+        QTemporaryDir directory; const auto root = directory.filePath("Clips"); QVERIFY(QDir().mkpath(root + "/Clips")); QVERIFY(QDir().mkpath(root + "/dead by daylight"));
+        const auto write = [](const QString& path, const QByteArray& bytes) { QFile file(path); return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(); };
+        const auto alpha = root + "/Clips/Alpha.mp4", bravo = root + "/Bravo.mp4", taken = root + "/dead by daylight/Bravo.mp4", delta = root + "/Clips/Delta.mp4";
+        QVERIFY(write(alpha, "alpha")); QVERIFY(write(bravo, "bravo")); QVERIFY(write(taken, "taken")); QVERIFY(write(delta, "delta"));
+        // A folder made by hand under another letter case is the game's; a missing one is named safely, not yet created.
+        QCOMPARE(categoryFolder(root, "Dead by Daylight"), QDir::cleanPath(root + "/dead by daylight"));
+        QCOMPARE(categoryFolder(root, "Grand Theft Auto VI"), QDir::cleanPath(root + "/Grand Theft Auto VI")); QVERIFY(!QFileInfo::exists(root + "/Grand Theft Auto VI"));
+        QCOMPARE(categoryFolder(root, "ARC: Raiders"), QDir::cleanPath(root + "/ARC_ Raiders"));
+        QVERIFY(isInside(alpha, root)); QVERIFY(isInside(alpha, root + "/clips")); QVERIFY(!isInside(alpha, root + "/Clip")); QVERIFY(!isInside(root, root)); QVERIFY(samePath(root + "/CLIPS/alpha.mp4", alpha));
+        // The game's folder is created; a name taken there gets « (2) »; a file already in its folder or gone is said, never lost.
+        const auto moves = moveFiles({{alpha, categoryFolder(root, "Grand Theft Auto VI")}, {bravo, categoryFolder(root, "Dead by Daylight")}, {delta, root + "/Clips"}, {root + "/absent.mp4", root + "/Autre"}});
+        QCOMPARE(moves.moved.size(), 2); QCOMPARE(moves.errors.size(), 1); QVERIFY(moves.errors.first().startsWith("absent.mp4"));
+        QCOMPARE(moves.moved[0].to, QDir::cleanPath(root + "/Grand Theft Auto VI/Alpha.mp4")); QCOMPARE(moves.moved[1].to, QDir::cleanPath(root + "/dead by daylight/Bravo (2).mp4"));
+        QVERIFY(!QFile::exists(alpha)); QVERIFY(!QFile::exists(bravo)); QVERIFY(QFile::exists(delta)); QVERIFY(!QFileInfo::exists(root + "/Autre"));
+        { QFile file(moves.moved[1].to); QVERIFY(file.open(QIODevice::ReadOnly)); QCOMPARE(file.readAll(), QByteArray("bravo")); }
+        { QFile file(taken); QVERIFY(file.open(QIODevice::ReadOnly)); QCOMPARE(file.readAll(), QByteArray("taken")); }
+        // The labels follow: the game chosen, the marks of the file, and the folder it left, kept after a restart.
+        const auto path = directory.filePath("config/library-tags.json"); LibraryLabels labels(path); QString error; QVERIFY(labels.load(error));
+        QVERIFY(labels.setFavorites({alpha}, true, error));
+        QVERIFY(labels.file({{alpha, moves.moved[0].to, "Grand Theft Auto VI"}, {delta, delta, "Valorant"}}, error));
+        LibraryLabels reloaded(path); QVERIFY(reloaded.load(error));
+        QCOMPARE(reloaded.gameFor(moves.moved[0].to, {}), QString("Grand Theft Auto VI")); QVERIFY(reloaded.isFavorite(moves.moved[0].to)); QVERIFY(!reloaded.isFavorite(alpha));
+        QCOMPARE(QDir::cleanPath(reloaded.originOf(moves.moved[0].to)), QDir::cleanPath(root + "/Clips")); QVERIFY(reloaded.originOf(delta).isEmpty()); QCOMPARE(reloaded.gameFor(delta, {}), QString("Valorant"));
+        // Moved again, it keeps its first origin; back there, unclassified, it has neither label nor origin.
+        const auto again = moveFiles({{moves.moved[0].to, root + "/Valorant"}}); QCOMPARE(again.moved.size(), 1);
+        QVERIFY(reloaded.file({{moves.moved[0].to, again.moved[0].to, "Valorant"}}, error)); QCOMPARE(QDir::cleanPath(reloaded.originOf(again.moved[0].to)), QDir::cleanPath(root + "/Clips"));
+        const auto back = moveFiles({{again.moved[0].to, reloaded.originOf(again.moved[0].to)}}); QCOMPARE(back.moved.size(), 1); QCOMPARE(back.moved[0].to, QDir::cleanPath(alpha));
+        QVERIFY(reloaded.file({{again.moved[0].to, back.moved[0].to, {}}}, error)); QVERIFY(reloaded.originOf(alpha).isEmpty()); QCOMPARE(reloaded.gameFor(alpha, "Clips"), QString("Clips")); QVERIFY(reloaded.isFavorite(alpha));
+    }
     void batchDeletionPreservesFailuresAndOnlyProcessesSelectedFilesOnce() {
         QTemporaryDir directory; const auto one = directory.filePath("one.mp4"), two = directory.filePath("two.mp4"), other = directory.filePath("other.mp4");
         for (const auto& path : {one, two, other}) { QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly)); file.write("original"); }
@@ -118,6 +320,22 @@ private slots:
         profile.sources[2].trackId = profile.tracks[2].id; game.excludeSeparateApplications = false; QCOMPARE(applicationExclusions(game, profile).size(), 1);
         AppConfig loaded; QString error; QVERIFY2(AppConfig::fromJson(config.toJson(), loaded, error), qPrintable(error));
         QCOMPARE(loaded.profiles.first().sources[1].excludedApplications, game.excludedApplications); QVERIFY(!loaded.profiles.first().sources[1].excludeSeparateApplications);
+        // Old profiles keep the global choice. An explicit exception is scoped
+        // to the selected application and survives writing the profile.
+        QVERIFY(!loaded.profiles.first().sources[2].excludeFromMix.has_value());
+        auto& app=profile.sources[2];
+        app.excludeFromMix=true; QCOMPARE(applicationExclusions(game,profile).size(),2);
+        app.enabled=false; QCOMPARE(applicationExclusions(game,profile).size(),1);
+        app.enabled=true; game.excludeSeparateApplications=true;
+        app.excludeFromMix=false; QCOMPARE(applicationExclusions(game,profile).size(),1);
+        QVERIFY2(AppConfig::fromJson(config.toJson(),loaded,error),qPrintable(error));
+        QVERIFY(loaded.profiles.first().sources[2].excludeFromMix.has_value());
+        QVERIFY(!*loaded.profiles.first().sources[2].excludeFromMix);
+        QCOMPARE(applicationExclusions(loaded.profiles.first().sources[1],loaded.profiles.first()).size(),1);
+        game.excludedApplications.append("c:/discord/Discord.exe");
+        QCOMPARE(applicationExclusions(game,profile).size(),2);
+        app.excludeFromMix.reset();
+        QCOMPARE(applicationExclusions(game,profile).size(),2);
     }
     void legacyGameSourceMigratesOnceWithoutChangingOtherSources() {
         auto config = AppConfig::defaults(); config.profiles.first().sources[1].kind = SourceKind::Application;
@@ -130,10 +348,42 @@ private slots:
     void audioTreesExcludeSelectedAppsDescendantsAndThePlayerWithoutDoubleCapture() {
         QList<AudioProcess> processes{{10, 1, "C:/Game.exe"}, {11, 10, "C:/GameWorker.exe"}, {20, 1, "C:/Discord/Discord.exe"}, {21, 20, "C:/Helper.exe"}, {30, 1, "C:/Browser.exe"}, {99, 1, "C:/Clipsapp.exe"}, {100, 99, "C:/ffmpeg.exe"}};
         const QList<quint32> sessions{10, 11, 20, 21, 30, 99, 100, 300};
-        QCOMPARE(includedAudioRoots(processes, sessions, {"c:\\DISCORD\\discord.exe"}, 99), QList<quint32>({10, 30}));
+        auto plan = planAudioCapture(processes, sessions, {"c:\\DISCORD\\discord.exe"}, 99);
+        QCOMPARE(plan.roots, QList<quint32>({10, 30})); QCOMPARE(plan.covered.keys(), QList<quint32>({11})); QCOMPARE(plan.covered.value(11), QList<quint32>({10}));
         processes.append({12, 10, "C:/Discord/Discord.exe"});
-        QCOMPARE(includedAudioRoots(processes, sessions, {"C:/Discord/Discord.exe"}, 99), QList<quint32>({11, 30}));
-        QCOMPARE(includedAudioRoots(processes, {21, 100}, {"C:/Discord/Discord.exe"}, 99).size(), 0);
+        plan = planAudioCapture(processes, sessions, {"C:/Discord/Discord.exe"}, 99); QCOMPARE(plan.roots, QList<quint32>({11, 30})); QVERIFY(plan.covered.isEmpty());
+        plan = planAudioCapture(processes, {21, 100}, {"C:/Discord/Discord.exe"}, 99); QVERIFY(plan.roots.isEmpty()); QVERIFY(plan.covered.isEmpty());
+    }
+    void aGameUnderItsLaunchersIsListedWithEachOfThem() {
+        // Fortnite: the launcher of Epic, then three of its own, the last one started by the anti-cheat service.
+        const QList<AudioProcess> processes{{3940, 7276, "C:/Epic/EpicGamesLauncher.exe", 100}, {1420, 3940, "C:/Fortnite/FortniteBootstrapper.exe", 200},
+            {7048, 1420, "C:/Fortnite/FortniteLauncher.exe", 210}, {12448, 7048, "C:/Fortnite/FortniteClient_EAC_EOS.exe", 215}, {2656, 12448, "C:/Fortnite/FortniteClient.exe", 230}};
+        const auto plan = planAudioCapture(processes, {3940, 7048, 2656}, {}, 99);
+        QCOMPARE(plan.roots, QList<quint32>({3940})); QCOMPARE(plan.covered.value(2656), QList<quint32>({7048, 3940})); QCOMPARE(plan.covered.value(7048), QList<quint32>({3940}));
+    }
+    void aParentNumberTakenAgainIsNotAParent() {
+        // Discord's updater is gone; the browser, started later, was given its number.
+        const QList<AudioProcess> processes{{20, 7, "C:/Discord/Discord.exe", 100}, {7, 1, "C:/Browser/Browser.exe", 500}, {30, 1, "C:/Game.exe", 50}, {31, 30, "C:/GameAudio.exe", 60}};
+        auto plan = planAudioCapture(processes, {7, 20}, {"C:/Browser/Browser.exe"}, 99);
+        QCOMPARE(plan.roots, QList<quint32>({20})); QVERIFY(plan.covered.isEmpty());
+        // Without the times, the link is trusted as before; a real parent, older, stays one.
+        plan = planAudioCapture({{20, 7, "C:/Discord/Discord.exe"}, {7, 1, "C:/Browser/Browser.exe"}}, {7, 20}, {"C:/Browser/Browser.exe"}, 99); QVERIFY(plan.roots.isEmpty());
+        plan = planAudioCapture(processes, {30, 31}, {}, 99); QCOMPARE(plan.roots, QList<quint32>({30})); QCOMPARE(plan.covered.value(31), QList<quint32>({30}));
+    }
+    void aProcessIsCapturedApartOnlyWhenItsTreeStaysSilentWhileItPlays() {
+        AudioBlocks game, launcher;
+        for (qint64 block = 100; block < 110; ++block) { game.insert(block, 0.2f); launcher.insert(block, 0.0f); }
+        launcher.insert(99, 0.0f); launcher.insert(110, 0.0f);
+        QVERIFY(soundMissingFrom(game, launcher));
+        // The launcher that holds the game hears it too: taking it apart would double it.
+        AudioBlocks holding = launcher; for (qint64 block = 100; block < 110; ++block) holding.insert(block, 0.15f);
+        QVERIFY(!soundMissingFrom(game, holding));
+        // Less than half a second, or a launcher not heard at that moment: nothing is decided.
+        AudioBlocks brief; for (qint64 block = 100; block < 104; ++block) brief.insert(block, 0.2f);
+        QVERIFY(!soundMissingFrom(brief, launcher)); QVERIFY(!soundMissingFrom(game, {}));
+        // A quiet game, under -60 dB, says nothing either.
+        AudioBlocks quiet; for (qint64 block = 100; block < 110; ++block) quiet.insert(block, 0.0005f);
+        QVERIFY(!soundMissingFrom(quiet, launcher));
     }
     void anUpdatedApplicationKeepsItsIdentity() {
         // Discord moves to a new versioned folder at each update: its source and its exclusion follow it.
@@ -142,7 +392,33 @@ private slots:
         QVERIFY(applicationIdentity("C:/DiscordPTB/app-1.0.9262/Discord.exe") != applicationIdentity("C:/Discord/app-1.0.9262/Discord.exe"));
         QCOMPARE(applicationIdentity("C:/Games/Game.v1.2.exe"), QString("c:/games/game.v1.2.exe"));
         const QList<AudioProcess> processes{{10, 1, "C:/Game.exe"}, {20, 1, "C:/Discord/app-1.0.9262/Discord.exe"}};
-        QCOMPARE(includedAudioRoots(processes, {10, 20}, {"C:\\Discord\\app-1.0.9261\\Discord.exe"}, 99), QList<quint32>({10}));
+        QCOMPARE(planAudioCapture(processes, {10, 20}, {"C:\\Discord\\app-1.0.9261\\Discord.exe"}, 99).roots, QList<quint32>({10}));
+    }
+    void reportsQueueStallsSeparatelyFromEncoding() {
+        CapturePace pace;
+        for (int i = 0; i < 98; ++i) pace.add(144, 0, 100, 100, 100, 0, false, 50);
+        CapturePace slow;
+        slow.add(144, 0, 100, 100, 100, 1, false, 8000);
+        slow.add(144, 0, 100, 100, 100, 1, false, 10000);
+        pace.merge(slow);
+        QCOMPARE(pace.percentileUs(95), 500); QCOMPARE(pace.percentileUs(99), 8500);
+        QVERIFY(paceVerdict(pace).contains("disque"));
+        QVERIFY(qAbs(pace.fps(144) - 14400.0/102) < 0.001);
+    }
+    void snapshotsPinSharedBlocksThroughEviction() {
+        ReplayBuffer buffer(6000000, 8LL*1024*1024);
+        const auto add = [&](int i) {
+            buffer.push({0, i * 10000LL, i * 10000LL, 10000, i % 200 == 0, QByteArray(20, 'v')});
+            buffer.push({1, i * 10000LL - 20000, i * 10000LL - 20000, 10000, true, QByteArray(4, 's')});
+        };
+        for (int i=0; i<700; ++i) add(i);
+        const auto pinned = buffer;
+        for (int i=700; i<4000; ++i) add(i);
+        QCOMPARE(buffer.snapshot().startUs, 34000000);
+        buffer.clear();
+        const auto snap = pinned.snapshot();
+        QCOMPARE(snap.startUs, 0); QCOMPARE(snap.endUs, 7000000); QCOMPARE(snap.packets.size(), 1398);
+        QCOMPARE(pinned.fromLastKeyframe().size(), 198);
     }
     void replayCutsAtAKeyframeAndOrdersAllTracks() {
         ReplayBuffer buffer(3000000, 1048576);
@@ -178,7 +454,9 @@ private slots:
         auto config = AppConfig::defaults(); auto& replay = config.profiles.first().replay;
         QCOMPARE(replay.storage, QString("memory")); QCOMPARE(QFileInfo(replayDiskFolder(replay)).fileName(), QStringLiteral("Buffer du replay"));
         replay.storage = "disk"; replay.diskLimitMiB = 32768; replay.diskFolder = "D:/Buffer"; replay.keepMemory = true;
-        AppConfig loaded; QString error; QVERIFY2(AppConfig::fromJson(config.toJson(), loaded, error), qPrintable(error));
+        // The choice of the editor to lighten its exports is kept with the rest.
+        QVERIFY(!config.editorLighten); config.editorLighten = true;
+        AppConfig loaded; QString error; QVERIFY2(AppConfig::fromJson(config.toJson(), loaded, error), qPrintable(error)); QVERIFY(loaded.editorLighten);
         const auto& back = loaded.profiles.first().replay; QCOMPARE(back.storage, QString("disk")); QCOMPARE(back.diskLimitMiB, 32768); QCOMPARE(back.diskFolder, QString("D:/Buffer")); QVERIFY(back.keepMemory);
         QCOMPARE(replayDiskFolder(back), QString("D:/Buffer"));
         replay.diskFolder = "relatif"; QVERIFY(!config.validationErrors().isEmpty()); replay.diskFolder.clear(); replay.storage = "cloud"; QVERIFY(!config.validationErrors().isEmpty());
@@ -206,7 +484,7 @@ private slots:
         config.recordHotkey = config.screenshotHotkey; QVERIFY(!config.validationErrors().isEmpty());
         config.recordHotkey = config.profiles.first().replay.hotkey; QVERIFY(!config.validationErrors().isEmpty());
         // A file from before the recording, whose replay already took its key, gets the next free one.
-        auto old = AppConfig::defaults(); old.profiles.first().replay.hotkey = "Ctrl+Alt+F9"; auto json = old.toJson(); json.remove("recording");
+        auto old = AppConfig::defaults(); old.profiles.first().replay.hotkey = "Ctrl+Alt+F9"; auto json = old.toJson(); json.remove("recording"); json.remove("bookmarks");
         QVERIFY2(AppConfig::fromJson(json, loaded, error), qPrintable(error)); QCOMPARE(loaded.recordHotkey, QString("Ctrl+Alt+F8"));
     }
     void reorderedPicturesStartOnScreenTimeAndNeverEndOnAHole() {
@@ -216,6 +494,8 @@ private slots:
         for (int index = 0; index < 8; ++index) buffer.push({1, index * frame, index * frame, frame, true, QByteArray(10, 'a')});
         push(0, 0, true); push(3, 1); push(1, 2); push(2, 3);
         // Nothing says yet that the pictures decoded after the first are all there: the clip stops on it.
+        QCOMPARE(buffer.seconds(), 0.04);
+        QCOMPARE(buffer.fromLastKeyframe().first().dtsUs, -2 * frame);
         auto snapshot = buffer.snapshot(); QCOMPARE(snapshot.startUs, qint64(0)); QCOMPARE(snapshot.endUs, frame);
         push(6, 4); snapshot = buffer.snapshot(); QCOMPARE(snapshot.endUs, 4 * frame);
         push(4, 5); QCOMPARE(buffer.snapshot().endUs, 4 * frame);
@@ -492,9 +772,9 @@ private slots:
     }
     void loginStartIsAddedRepairedAndRemoved() {
 #ifdef Q_OS_WIN
-        // A key of the tests' own, never the one Windows reads at the opening of the session.
-        const QString location = "HKEY_CURRENT_USER\\Software\\Clipsapp-tests\\Run"; QString error;
-        const auto cleanup = qScopeGuard([] { QSettings("HKEY_CURRENT_USER\\Software", QSettings::NativeFormat).remove("Clipsapp-tests"); });
+        const LoginFixture login;
+        const auto& location = login.location;
+        QString error;
         QSettings(location, QSettings::NativeFormat).setValue("Voisin", "C:/voisin.exe");
         QVERIFY(!loginStartWorks(location));
         QVERIFY2(setLoginStart(location, QCoreApplication::applicationFilePath(), true, error), qPrintable(error)); QVERIFY(loginStartWorks(location));
@@ -511,10 +791,12 @@ private slots:
     void uninstallRemovesOnlyThisCopysTracesAndNeverTheClips() {
 #ifdef Q_OS_WIN
         QTemporaryDir directory; QString error;
+        QVERIFY(directory.isValid());
         const auto install = directory.filePath("Clipsapp"), executable = install + "/Clipsapp.exe", other = directory.filePath("Autre copie/Clipsapp.exe");
         for (const auto& path : {executable, other}) { QVERIFY(QDir().mkpath(QFileInfo(path).absolutePath())); QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly)); file.write("exe"); }
-        const auto programs = directory.filePath("Programs"), config = directory.filePath("AppData/Clipsapp"); const QString location = "HKEY_CURRENT_USER\\Software\\Clipsapp-tests\\Run";
-        const auto cleanup = qScopeGuard([] { QSettings("HKEY_CURRENT_USER\\Software", QSettings::NativeFormat).remove("Clipsapp-tests"); });
+        const auto programs = directory.filePath("Programs"), config = directory.filePath("AppData/Clipsapp");
+        const LoginFixture login;
+        const auto& location = login.location;
         auto settings = AppConfig::defaults(); const auto saveLibrary = [&](const QString& library) { settings.libraryPath = library; QString failure; return ConfigStore(config).save(settings, failure); };
         QVERIFY(setStartMenuShortcut(programs, executable, true, error)); QVERIFY(setLoginStart(location, executable, true, error));
         // Clips kept inside the folder about to be deleted: nothing is touched, and the script stops.
@@ -546,8 +828,127 @@ private slots:
         QCOMPARE(loaded.gameMixes, config.gameMixes); QCOMPARE(loaded.gameMixHistory.value("ARC Raiders").size(), 2); QCOMPARE(loaded.gameMixDeclined.value("EA SPORTS FC 27").value("jeu"), 0.7);
         QVERIFY(!loaded.gameMixHistory.contains("EA SPORTS FC 27"));
     }
+    void theCaptureSaysWhichStageMadeItLoseImages() {
+        // 60 images per second: an image has 16,7 ms. Nine in time, then one whose encoding took 40 ms and cost two.
+        CapturePace pace; for (int image = 0; image < 9; ++image) pace.add(60, 200, 1500, 4000, 300, 0, image % 3 == 0);
+        pace.add(60, 100, 2000, 40000, 300, 2, false);
+        QCOMPARE(pace.images, 10); QCOMPARE(pace.lost, 2); QCOMPARE(pace.repeated, 3); QCOMPARE(pace.over[CapturePace::Encode], 1); QCOMPARE(pace.over[CapturePace::Read], 0);
+        QVERIFY(qAbs(pace.lostShare() - 2.0 / 12.0) < 1e-9);
+        const auto summary = paceSummary(pace);
+        QVERIFY2(summary.startsWith(QStringLiteral("10 images, 2 perdues (16,7 %), 3 répétées")), qPrintable(summary));
+        QVERIFY2(summary.contains(QStringLiteral("encodage 7,6 / 40,0 ms")) && summary.contains(QStringLiteral("lecture de l'écran 1,6 / 2,0 ms")) && summary.contains(QStringLiteral("réveil en retard de 0,2 / 0,2 ms")), qPrintable(summary));
+        QVERIFY(paceVerdict(pace).contains(QStringLiteral("l'encodeur ne suit pas")));
+        // Each stage has its own words; nothing lost, nothing to explain.
+        CapturePace late; late.add(60, 30000, 1000, 3000, 200, 1, false); QVERIFY(paceVerdict(late).contains(QStringLiteral("réveillé en retard")));
+        CapturePace reading; reading.add(60, 100, 25000, 3000, 200, 1, false); QVERIFY(paceVerdict(reading).contains(QStringLiteral("lecture de l'écran")));
+        CapturePace fine; fine.add(60, 100, 1000, 3000, 200, 0, false); QVERIFY(paceVerdict(fine).isEmpty());
+        // Lost without any image over its time by itself: the stage that ran longest at its worst.
+        CapturePace spread; spread.add(60, 100, 6000, 5000, 200, 1, false); QVERIFY(paceVerdict(spread).contains(QStringLiteral("lecture de l'écran")));
+        // Periods add up into the whole capture.
+        CapturePace whole = pace; whole.merge(late); QCOMPARE(whole.images, 11); QCOMPARE(whole.lost, 3); QCOMPARE(whole.maxUs[CapturePace::Wake], 30000); QCOMPARE(whole.over[CapturePace::Wake], 1);
+        MachineLoad load; QVERIFY(loadSummary(load).isEmpty());
+        load.processor = 83; load.memory = 71; load.graphics = 99; load.graphicsTop = 91; load.graphicsTopName = "Fortnite"; load.encoder = 45;
+        QCOMPARE(loadSummary(load), QStringLiteral("processeur 83 %, mémoire 71 %, carte graphique 99 % (dont Fortnite 91 %), encodeur vidéo 45 %"));
+    }
+    void aDiagnosticPutsWhatStandsOutFirst() {
+        // A machine and a capture with nothing wrong: nothing is said.
+        DiagnosticFacts calm; calm.clipWidth = 1920; calm.clipHeight = 1080; calm.clipFps = 60; calm.screenTarget = true; calm.screenWidth = 1920; calm.screenHeight = 1080; calm.screenHertz = 144;
+        calm.screenAdapter = calm.captureAdapter = "NVIDIA GeForce RTX 3070 Ti"; calm.encoder = "h264_nvenc"; calm.load.processor = 20; calm.load.graphics = 40; calm.load.memory = 50; calm.freeBytes = 200LL * 1073741824;
+        QVERIFY2(diagnosticFindings(calm).isEmpty(), qPrintable(diagnosticFindings(calm).join('|')));
+        // Images lost come first, with their cause; then whatever else weighs on the capture.
+        auto bad = calm; bad.lostShare = 0.123; bad.verdict = "Cause probable : l'encodeur ne suit pas."; bad.recorders = QStringList{"Medal", "OBS Studio"}; bad.onBattery = true;
+        bad.clipWidth = 2560; bad.clipHeight = 1440; bad.screenHertz = 50; bad.screenHdr = true; bad.screenAdapter = "Intel(R) UHD Graphics"; bad.encoder = "h264_mf";
+        bad.load.graphics = 99; bad.load.graphicsTop = 92; bad.load.graphicsTopName = "FortniteClient-Win64-Shipping"; bad.load.processor = 95; bad.load.memory = 93; bad.freeBytes = 2LL * 1073741824;
+        const auto found = diagnosticFindings(bad); const auto all = found.join('|');
+        QVERIFY2(found.value(0).startsWith(QStringLiteral("La capture a perdu 12,3 % de ses images. Cause probable : l'encodeur ne suit pas.")), qPrintable(all));
+        QVERIFY2(found.value(1).startsWith(QStringLiteral("Medal, OBS Studio sont ouverts en même temps que Clipsapp")), qPrintable(all));
+        for (const auto& expected : {QStringLiteral("sur batterie"), QStringLiteral("2560 × 1440 alors que l'écran capturé fait 1920 × 1080"), QStringLiteral("60 FPS demandés pour un écran à 50 Hz"), QStringLiteral("en HDR"), QStringLiteral("« Intel(R) UHD Graphics » et la capture tourne sur « NVIDIA GeForce RTX 3070 Ti »"),
+                                     QStringLiteral("h264_mf"), QStringLiteral("carte graphique est à 99 % à l'instant, dont 92 % pour FortniteClient-Win64-Shipping"), QStringLiteral("processeur est à 95 %"), QStringLiteral("mémoire est occupée à 93 %"), QStringLiteral("2,0 Gio sur le disque")})
+            QVERIFY2(all.contains(expected), qPrintable(expected + QStringLiteral(" absent de ") + all));
+        QCOMPARE(found.size(), 12);
+        // The saver says more than the battery; a screen that stands in is said, a capture left on black too.
+        auto saving = calm; saving.onBattery = saving.powerSaver = true; QCOMPARE(diagnosticFindings(saving).size(), 1); QVERIFY(diagnosticFindings(saving).first().contains(QStringLiteral("économiseur")));
+        auto replaced = calm; replaced.standIn = "Écran 2"; QVERIFY(diagnosticFindings(replaced).value(0).contains(QStringLiteral("Écran 2 est capturé à sa place")));
+        auto black = calm; black.screenLost = true; QVERIFY(diagnosticFindings(black).value(0).contains(QStringLiteral("noirs")));
+        // A window is neither bigger nor slower than a screen it is not compared to.
+        auto window = calm; window.screenTarget = false; window.clipWidth = 3840; window.clipHeight = 2160; QVERIFY(diagnosticFindings(window).isEmpty());
+    }
+    void aGameIsRecognisedByWhatProvesItAndNamedByItsStore() {
+        QTemporaryDir directory; const auto write = [&](const QString& path, const QByteArray& content = "x") { const auto full = directory.filePath(path); if (!QDir().mkpath(QFileInfo(full).absolutePath())) return QString(); QFile file(full); if (!file.open(QIODevice::WriteOnly)) return QString(); file.write(content); return full; };
+        // Steam: the library says the name of the game installed in the folder, which is not always that of the folder.
+        const auto counter = write("Steam/steamapps/common/Counter-Strike Global Offensive/game/bin/win64/cs2.exe");
+        write("Steam/steamapps/appmanifest_730.acf", "\"AppState\"\n{\n\t\"name\"\t\t\"Counter-Strike 2\"\n\t\"installdir\"\t\t\"Counter-Strike Global Offensive\"\n}\n");
+        write("Steam/steamapps/appmanifest_620.acf", "\"AppState\"\n{\n\t\"name\"\t\t\"Portal 2\"\n\t\"installdir\"\t\t\"Portal 2\"\n}\n");
+        auto facts = gameFacts(counter); QVERIFY(facts.game); QCOMPARE(facts.name, QString("Counter-Strike 2")); QCOMPARE(facts.proof, QStringLiteral("installé par Steam"));
+        // Without its manifest the game is still one, and keeps the name of its folder.
+        facts = gameFacts(write("Steam/steamapps/common/Sans Manifeste/jeu.exe")); QVERIFY(facts.game); QVERIFY(facts.name.isEmpty());
+        // Epic: the game installed in the folder names every program of it; what Epic launches and does not call a game is none.
+        const auto epic = directory.filePath("Manifests"); const auto install = QDir::toNativeSeparators(directory.filePath("Epic Games/Fortnite"));
+        const auto item = [&](const QString& name, const QString& launch, const QString& category) { return QJsonDocument(QJsonObject{{"DisplayName", name}, {"InstallLocation", install}, {"LaunchExecutable", launch}, {"AppCategories", QJsonArray{category, "applications"}}}).toJson(); };
+        write("Manifests/A.item", item("Unreal Editor pour Fortnite", "FortniteGame/Binaries/Win64/UnrealEditorFortnite-Win64-Shipping.exe", "addons/launchable"));
+        write("Manifests/B.item", item("Fortnite", "FortniteGame/Binaries/Win64/FortniteBootstrapper.exe", "games")); write("Manifests/C.item", "pas du JSON");
+        facts = gameFacts(write("Epic Games/Fortnite/FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe"), epic); QVERIFY(facts.game); QCOMPARE(facts.name, QString("Fortnite")); QCOMPARE(facts.proof, QStringLiteral("installé par Epic Games"));
+        facts = gameFacts(write("Epic Games/Fortnite/FortniteGame/Binaries/Win64/UnrealEditorFortnite-Win64-Shipping.exe"), epic); QVERIFY(!facts.game); QVERIFY(facts.settled); QCOMPARE(facts.name, QString("Unreal Editor pour Fortnite"));
+        // A folder that only begins like that of a game is another folder.
+        facts = gameFacts(write("Epic Games/Fortnite Outils/outil.exe"), epic); QVERIFY(facts.name.isEmpty());
+        // Elsewhere, the files of an engine or of a store beside the program, or the way it is named.
+        const auto unity = write("Ailleurs/Petit Jeu/PetitJeu.exe"); QVERIFY(!gameFacts(unity, epic).game); write("Ailleurs/Petit Jeu/UnityPlayer.dll"); QVERIFY(gameFacts(unity, epic).game);
+        const auto data = write("Ailleurs/Vieux Jeu/Vieux.exe"); QVERIFY(QDir().mkpath(directory.filePath("Ailleurs/Vieux Jeu/Vieux_Data"))); QVERIFY(gameFacts(data).game);
+        QVERIFY(gameFacts(write("Ailleurs/Autre/Binaries/Win64/Autre-Win64-Shipping.exe")).game);
+        // A tool is no game, until the user follows it for the automatic replay: then it is one, whatever its version.
+        const auto tool = write("Outils/1.4.2/Montage.exe"); QVERIFY(!gameFacts(tool, epic).game);
+        declareGames({directory.filePath("Outils/1.3.0/Montage.exe")}); facts = gameFacts(tool, epic); QVERIFY(facts.game); QVERIFY(facts.proof.contains(QStringLiteral("replay automatique")));
+        declareGames({}); QVERIFY(!gameFacts(tool, epic).game);
+    }
+    void theFolderOfAGameIsTheOneItAlreadyHasUnderAnotherSpelling() {
+        QTemporaryDir directory; const auto root = directory.path(); for (const auto* name : {"ARK_ Survival Ascended", "EA SPORTS FC 27", "Fortnite"}) QVERIFY(QDir(root).mkpath(name));
+        QCOMPARE(categoryFolder(root, "ARK Survival Ascended"), QDir::cleanPath(root + "/ARK_ Survival Ascended")); QCOMPARE(categoryFolder(root, "ARK: Survival Ascended"), QDir::cleanPath(root + "/ARK_ Survival Ascended"));
+        QCOMPARE(categoryFolder(root, QString::fromUtf8("EA SPORTS FC\u2122 27")), QDir::cleanPath(root + "/EA SPORTS FC 27")); QCOMPARE(categoryFolder(root, "fortnite"), QDir::cleanPath(root + "/Fortnite"));
+        // Another game, or a name without a letter, has a folder of its own.
+        QCOMPARE(categoryFolder(root, "ARK Survival Evolved"), QDir::cleanPath(root + "/ARK Survival Evolved")); QCOMPARE(categoryFolder(root, "???"), QDir::cleanPath(root + "/___"));
+    }
+    void aScreenThatIsGoneIsStoodInForByTheMainScreenThenTheOthers() {
+#ifdef Q_OS_WIN
+        const auto screen = [](quintptr handle, const QString& path, bool primary) { WindowsMonitor monitor; monitor.handle = reinterpret_cast<void*>(handle); monitor.device = QStringLiteral("\\\\.\\DISPLAY%1").arg(handle); monitor.path = path; monitor.number = int(handle); monitor.primary = primary; return monitor; };
+        const auto order = [](const QList<WindowsMonitor>& screens) { QStringList names; for (const auto& item : screens) names << monitorName(item); return names.join(' '); };
+        const QList<WindowsMonitor> all{screen(1, "side", false), screen(2, "main", true), screen(3, "third", false)};
+        // The screen chosen comes first, main or not; then the main screen, then the rest as Windows lists them.
+        QCOMPARE(order(captureCandidates("screen:side", all)), QStringLiteral("Écran 1 Écran 2 Écran 3"));
+        QCOMPARE(order(captureCandidates("screen:third", all)), QStringLiteral("Écran 3 Écran 2 Écran 1"));
+        QCOMPARE(order(captureCandidates("screen:main", all)), QStringLiteral("Écran 2 Écran 1 Écran 3"));
+        // Gone, the main screen stands in for it; the main screen gone too, whichever is left.
+        QCOMPARE(order(captureCandidates("screen:unplugged", all)), QStringLiteral("Écran 2 Écran 1 Écran 3"));
+        QCOMPARE(order(captureCandidates("screen:main", {all[0], all[2]})), QStringLiteral("Écran 1 Écran 3"));
+        // A target written before paths names the device, and no screen at all leaves nothing to show.
+        QCOMPARE(order(captureCandidates("screen:\\\\.\\DISPLAY3", all)), QStringLiteral("Écran 3 Écran 2 Écran 1"));
+        QVERIFY(captureCandidates("screen:main", {}).isEmpty());
+#endif
+    }
+    void versionOnePreferences() {
+        auto cfg=AppConfig::defaults();
+        QVERIFY(cfg.screenshotToClipboard); QVERIFY(!cfg.permanentDelete);
+        QCOMPARE(cfg.recordSoundId,QString("Nacre"));
+        cfg.clipSavedSound=false; cfg.clipSavedSoundVolume=21;
+        cfg.clipSavedSoundId="duo"; cfg.screenshotSoundId="shutter";
+        cfg.recordSoundId="beep"; cfg.stopSoundId="drop";
+        auto old=cfg.toJson(); old.remove("soundDefaultsVersion");
+        old.remove("permanentDelete");
+        auto shots=old.value("screenshots").toObject(); shots.remove("copyToClipboard");
+        old.insert("screenshots",shots);
+        AppConfig upgraded; QString error;
+        QVERIFY2(AppConfig::fromJson(old,upgraded,error),qPrintable(error));
+        QCOMPARE(upgraded.clipSavedSoundId,QString("Clip")); QCOMPARE(upgraded.screenshotSoundId,QString("Capture"));
+        QCOMPARE(upgraded.recordSoundId,QString("Nacre")); QCOMPARE(upgraded.stopSoundId,QString("Fin"));
+        QVERIFY(!upgraded.clipSavedSound); QCOMPARE(upgraded.clipSavedSoundVolume,21);
+        QVERIFY(upgraded.screenshotToClipboard); QVERIFY(!upgraded.permanentDelete);
+        cfg.permanentDelete=true; cfg.screenshotToClipboard=false;
+        QVERIFY2(AppConfig::fromJson(cfg.toJson(),upgraded,error),qPrintable(error));
+        QCOMPARE(upgraded.clipSavedSoundId,QString("duo")); QCOMPARE(upgraded.screenshotSoundId,QString("shutter"));
+        QCOMPARE(upgraded.recordSoundId,QString("beep")); QCOMPARE(upgraded.stopSoundId,QString("drop"));
+        QVERIFY(upgraded.permanentDelete); QVERIFY(!upgraded.screenshotToClipboard);
+    }
     void screenshotSettingsRoundTripAndNeverShareTheReplayShortcut() {
-        auto config = AppConfig::defaults(); QCOMPARE(config.screenshotHotkey, QString("Ctrl+Alt+F11")); QVERIFY(config.screenshotSound); QCOMPARE(config.screenshotSoundId, QString("shutter"));
+        auto config = AppConfig::defaults(); QCOMPARE(config.screenshotHotkey, QString("Ctrl+Alt+F11")); QVERIFY(config.screenshotSound); QCOMPARE(config.screenshotSoundId, QString("Capture"));
         config.screenshotHotkey = "Ctrl+Shift+S"; config.screenshotSound = false; config.screenshotSoundId = "chime"; config.screenshotSoundVolume = 35;
         AppConfig loaded; QString error; QVERIFY2(AppConfig::fromJson(config.toJson(), loaded, error), qPrintable(error));
         QCOMPARE(loaded.screenshotHotkey, QString("Ctrl+Shift+S")); QVERIFY(!loaded.screenshotSound); QCOMPARE(loaded.screenshotSoundId, QString("chime")); QCOMPARE(loaded.screenshotSoundVolume, 35);
@@ -586,7 +987,7 @@ private slots:
         QVERIFY(defaultConfigDirectory().endsWith("/Clipsapp")); QVERIFY(!defaultConfigDirectory().endsWith("Clipsapp/Clipsapp"));
     }
     void quickSyncGoesBackToAutomaticAndTheSavedSoundRoundTrips() {
-        auto config = AppConfig::defaults(); QCOMPARE(config.clipSavedSoundId, QString("duo")); QCOMPARE(config.clipSavedSoundVolume, 50);
+        auto config = AppConfig::defaults(); QCOMPARE(config.clipSavedSoundId, QString("Clip")); QCOMPARE(config.clipSavedSoundVolume, 50);
         config.clipSavedSoundId = "chime"; config.clipSavedSoundVolume = 80;
         auto json = config.toJson(); AppConfig loaded; QString error; QVERIFY2(AppConfig::fromJson(json, loaded, error), qPrintable(error));
         QCOMPARE(loaded.clipSavedSoundId, QString("chime")); QCOMPARE(loaded.clipSavedSoundVolume, 80);
@@ -646,4 +1047,3 @@ private slots:
 };
 QTEST_GUILESS_MAIN(CoreTests)
 #include "core_tests.moc"
-

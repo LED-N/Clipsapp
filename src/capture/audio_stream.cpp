@@ -1,4 +1,5 @@
 #include "audio_stream.h"
+#include "core/i18n.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -11,7 +12,7 @@ namespace {
 void check(int result) {
     if (result < 0) {
         char message[AV_ERROR_MAX_STRING_SIZE]; av_strerror(result, message, sizeof(message));
-        throw std::runtime_error(std::string("Conversion audio : ") + message);
+        throw std::runtime_error(std::string(trText("Conversion audio : ").toStdString()) + message);
     }
 }
 AVSampleFormat sampleFormat(AudioSampleFormat format) {
@@ -22,16 +23,16 @@ AVSampleFormat sampleFormat(AudioSampleFormat format) {
     case AudioSampleFormat::Signed16: return AV_SAMPLE_FMT_S16;
     case AudioSampleFormat::Signed24: case AudioSampleFormat::Signed32: return AV_SAMPLE_FMT_S32;
     }
-    throw std::runtime_error("Format audio non pris en charge.");
+    throw std::runtime_error(trText("Format audio non pris en charge.").toStdString());
 }
 }
 AudioStream::AudioStream(const AudioInputFormat& format) : m_format(format) {
     if (format.sampleRate < 8000 || format.sampleRate > 384000 || format.channels < 1 || format.channels > 32)
-        throw std::runtime_error("Fréquence ou nombre de canaux audio non pris en charge.");
+        throw std::runtime_error(trText("Fréquence ou nombre de canaux audio non pris en charge.").toStdString());
     AVChannelLayout input{}, output = AV_CHANNEL_LAYOUT_STEREO;
     if (format.channelMask) {
         check(av_channel_layout_from_mask(&input, format.channelMask));
-        if (input.nb_channels != format.channels) { av_channel_layout_uninit(&input); throw std::runtime_error("Canaux audio incohérents."); }
+        if (input.nb_channels != format.channels) { av_channel_layout_uninit(&input); throw std::runtime_error(trText("Canaux audio incohérents.").toStdString()); }
     } else av_channel_layout_default(&input, format.channels);
     const int result = swr_alloc_set_opts2(&m_context, &output, AV_SAMPLE_FMT_FLT, 48000,
                                          &input, sampleFormat(format.samples), format.sampleRate, 0, nullptr);

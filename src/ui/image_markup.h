@@ -1,21 +1,10 @@
 #pragma once
-#include <QColor>
-#include <QList>
-#include <QPointF>
+#include "image_tools.h"
 #include <QPointer>
 #include <QWidget>
 class QPainter;
 namespace clipsapp {
 class VideoCanvas;
-// A stroke or a shape drawn on a picture, in the pixels of that picture: it lands the same on the
-// full picture as on the view it was drawn in.
-struct Mark {
-    enum Kind { Pen, Arrow, Rectangle, Ellipse };
-    Kind kind = Pen; QColor color = Qt::red; double width = 6;
-    // The points of a stroke; for a shape, where the drag began and where it ended.
-    QList<QPointF> points;
-};
-void paintMarks(QPainter& painter, const QList<Mark>& marks);
 // Laid over a canvas: shows the marks where the picture is drawn, and while drawing, takes the
 // mouse to add new ones. Otherwise the mouse goes through it, to the crop.
 class MarkupLayer final : public QWidget {

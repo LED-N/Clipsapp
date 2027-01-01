@@ -1,4 +1,5 @@
 #include "crash_report.h"
+#include "core/i18n.h"
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -54,7 +55,7 @@ void installCrashReports(const QString& directory) {
     SetUnhandledExceptionFilter(onCrash);
     std::signal(SIGABRT, onAbort);
     // An exception that nothing caught says so in the journal before the program ends.
-    std::set_terminate([] { qCritical("Arrêt sur une exception non traitée."); std::abort(); });
+    std::set_terminate([] { qCritical("%s", qUtf8Printable(trText("Arrêt sur une exception non traitée."))); std::abort(); });
 #else
     Q_UNUSED(directory);
 #endif

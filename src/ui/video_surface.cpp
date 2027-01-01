@@ -3,7 +3,9 @@
 #include <QCoreApplication>
 #include <QEvent>
 #include <QGuiApplication>
+#include <QPointer>
 #include <QWindow>
+#include <utility>
 
 namespace clipsapp {
 namespace {
@@ -50,6 +52,29 @@ VideoSurface::VideoSurface(QWidget* parent) : QWidget(parent) {
 VideoSurface::~VideoSurface() = default;
 namespace {
 bool abandoned = false;
+QPointer<QWidget> cover;
+}
+bool VideoSurface::covered() const { return cover && cover->window() == window() && !cover->isAncestorOf(this); }
+// A surface under a cover stays hidden whatever its view asks; what it asks is kept for later.
+void VideoSurface::setVisible(bool visible) {
+    if (covered()) { m_restore = visible; if (visible) return; }
+    QWidget::setVisible(visible);
+}
+// Windows orders the windows of the widgets raised above a video among themselves, whatever Qt draws: one
+// raised after the view that covers the window would stand in front of it, as a black rectangle Qt never
+// paints. The view is put back in front of them.
+static void keepCoverInFront(const QWidget* raised) {
+    if (!cover || (raised && (cover->window() != raised->window() || cover == raised || cover->isAncestorOf(raised)))) return;
+    if (auto* handle = cover->windowHandle()) handle->raise();
+}
+void VideoSurface::coverShown() { keepCoverInFront(nullptr); }
+void VideoSurface::setCover(QWidget* window, QWidget* view) {
+    if (!window) return;
+    cover = view;
+    for (auto* surface : window->findChildren<VideoSurface*>()) {
+        if (surface->covered()) { if (!surface->isHidden()) { surface->m_restore = true; surface->QWidget::setVisible(false); } }
+        else if (std::exchange(surface->m_restore, false)) surface->QWidget::setVisible(true);
+    }
 }
 void VideoSurface::giveUp() { abandoned = true; }
 bool VideoSurface::lost() const { return !m_output || !m_output->valid(); }
@@ -62,6 +87,7 @@ void VideoSurface::raiseAbove(QWidget* widget) {
     if (!widget || !widget->window()->property("directVideo").toBool()) return;
     // A widget already on screen gets its window at once: its parents must be kept out of it first.
     widget->setAttribute(Qt::WA_DontCreateNativeAncestors); widget->setAttribute(Qt::WA_NativeWindow); NativePlace::keep(widget); widget->raise();
+    keepCoverInFront(widget);
 }
 QSize VideoSurface::deviceSize() const { const auto ratio = devicePixelRatioF(); return QSize(qRound(width() * ratio), qRound(height() * ratio)).expandedTo({1, 1}); }
 void VideoSurface::present(const GpuFrame& frame) { if (m_output) m_output->show(frame); }

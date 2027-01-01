@@ -1,175 +1,131 @@
 #include "replay_strip.h"
 #include "widgets.h"
+#include "panorama.h"
+#include <QCheckBox>
 #include <QHBoxLayout>
-#include <QKeySequence>
-#include <QLocale>
+#include <QStackedWidget>
 #include <QPainter>
-#include <QResizeEvent>
+#include <QTimer>
+#include <QVariantAnimation>
 #include <cmath>
-
 namespace clipsapp {
 namespace {
-class Brand final : public QWidget {
-public:
-    explicit Brand(QWidget* parent = nullptr) : QWidget(parent) { setFixedSize(186, 40); }
-protected:
-    void paintEvent(QPaintEvent*) override {
-        QPainter painter(this); paintLogo(painter, QRectF(0, 7, 26, 26));
-        auto font = uiFont(16, QFont::Bold); font.setLetterSpacing(QFont::PercentageSpacing, 99); painter.setFont(font); painter.setPen(tk::text);
-        painter.drawText(QRectF(36, 0, width() - 36, height()), Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("Clipsapp"));
-    }
-};
-// Title over one line of detail; both give way with an ellipsis when the window narrows.
-class TwoLines final : public QWidget {
-public:
-    explicit TwoLines(QWidget* parent = nullptr) : QWidget(parent) { setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed); }
-    void set(const QString& title, const QString& detail) { if (title == m_title && detail == m_detail) return; m_title = title; m_detail = detail; updateGeometry(); update(); }
-    QSize sizeHint() const override { return {std::max(QFontMetrics(uiFont(13, QFont::Bold)).horizontalAdvance(m_title), QFontMetrics(uiFont(12)).horizontalAdvance(m_detail)) + 2, 36}; }
-    QSize minimumSizeHint() const override { return {QFontMetrics(uiFont(13, QFont::Bold)).horizontalAdvance(m_title.section(QStringLiteral(" · "), 0, 0)) + 2, 36}; }
-protected:
-    void paintEvent(QPaintEvent*) override {
-        QPainter painter(this); const auto titleFont = uiFont(13, QFont::Bold); painter.setFont(titleFont); painter.setPen(tk::text);
-        const bool two = !m_detail.isEmpty();
-        painter.drawText(QRectF(0, two ? 1 : 0, width(), two ? 17 : height()), Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(titleFont).elidedText(m_title, Qt::ElideRight, width()));
-        if (!two) return;
-        const auto detailFont = uiFont(12); painter.setFont(detailFont); painter.setPen(tk::text2);
-        painter.drawText(QRectF(0, 18, width(), 16), Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(detailFont).elidedText(m_detail, Qt::ElideRight, width()));
-    }
-private:
-    QString m_title, m_detail;
-};
+QString clockText(int value, bool hours=false) {
+    return (hours || value>=3600 ? QStringLiteral("%1:").arg(value/3600,2,10,QChar('0')) : QString()) +
+        QStringLiteral("%1:%2").arg(value/60%60,2,10,QChar('0')).arg(value%60,2,10,QChar('0'));
+}
 class StatusBox final : public QWidget {
 public:
-    using QWidget::QWidget;
-    void set(const QColor& background, const QColor& border, const QColor& dot, bool ring) { m_background = background; m_border = border; m_dot = dot; m_ring = ring; update(); }
-protected:
+    bool on=false;
+    QColor ink;
+    QVariantAnimation line;
+    StatusBox() {
+        setFixedSize(211,54);
+        connect(&line,&QVariantAnimation::valueChanged,this,[this]{update();});
+    }
+    void display(bool active,QColor color){
+        if(active!=on && isVisible() && motion::duration(440)) {
+            line.stop();line.setEasingCurve(QEasingCurve::InOutCubic);
+            line.setDuration(motion::duration(470));line.setStartValue(0.);line.setEndValue(1.);line.start();
+        }
+        if(active!=on||ink!=color){on=active;ink=color;update();}
+    }
+    void enterEvent(QEnterEvent*) override{update();}
+    void leaveEvent(QEvent*) override{update();}
     void paintEvent(QPaintEvent*) override {
-        QPainter painter(this); painter.setRenderHint(QPainter::Antialiasing); painter.setPen(QPen(m_border, 1)); painter.setBrush(m_background);
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
-        const QRectF dot(14, (height() - 10) / 2.0, 10, 10);
-        if (m_ring) { painter.setPen(QPen(m_dot, 2)); painter.setBrush(Qt::NoBrush); painter.drawEllipse(dot.adjusted(1, 1, -1, -1)); }
-        else { painter.setPen(Qt::NoPen); painter.setBrush(m_dot); painter.drawEllipse(dot); }
+        QPainter p(this);p.setRenderHint(QPainter::Antialiasing);
+        QPainterPath edge;edge.addRoundedRect(QRectF(rect()).adjusted(1,1,-1,-1),14,14);
+        QLinearGradient fill(0,0,0,height());
+        fill.setColorAt(0,tk::mix(tk::window,on?ink:tk::text,on?.089:.061));
+        fill.setColorAt(1,tk::mix(tk::window,on?ink:tk::text,on?.036:.027));p.fillPath(edge,fill);
+        const auto color=on?tk::mix(tk::lineStrong,ink,underMouse()?.88:.48):underMouse()?tk::mix(tk::window,tk::accent,.62):tk::mix(tk::window,tk::text,.24);
+        const bool running=line.state()==QAbstractAnimation::Running;
+        p.setPen(QPen(running?(on?tk::lineStrong:ink):color,1.15));p.drawPath(edge);
+        if(running) {
+            p.setPen(QPen(on?ink:tk::lineStrong,1.8,Qt::SolidLine,Qt::RoundCap));
+            p.drawPath(edge.trimmed(0,line.currentValue().toDouble()));
+        }
+        if(objectName()=="replay-status"){p.setPen(tk::lineStrong);p.drawLine(width()-50,14,width()-50,height()-14);}
     }
-private:
-    QColor m_background = tk::surface, m_border = tk::line, m_dot = tk::text3; bool m_ring = true;
 };
-QString mebibytes(qint64 bytes) {
-    const QLocale french(QLocale::French, QLocale::France); const double value = bytes / 1048576.0;
-    return (value >= 1024 ? french.toString(value / 1024, 'f', 2) + QStringLiteral(" Gio") : french.toString(value, 'f', value >= 100 ? 0 : 1) + QStringLiteral(" Mio"));
 }
+class CaptureControl final : public QCheckBox {
+public:
+    QString primary,secondary;
+    QColor ink;
+    CaptureControl(){setCursor(Qt::PointingHandCursor);setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);}
+    bool hitButton(const QPoint& pt) const override{return rect().contains(pt);}
+    void display(bool active,const QString& title,const QString& detail,QColor color) {
+        QSignalBlocker block(this);setChecked(active);
+        static_cast<StatusBox*>(parentWidget())->display(active,color);
+        if(primary!=title||secondary!=detail||ink!=color) {
+            primary=title;secondary=detail;ink=color;setAccessibleDescription(primary+" · "+secondary);update();
+        }
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);p.setRenderHint(QPainter::Antialiasing);
+        QColor col=isChecked()?ink:tk::text;
+        if(!isEnabled())col=tk::text3;
+        const bool rec=objectName()=="record-switch";
+        p.setPen(QPen(col,1.6));
+        if(rec){p.drawEllipse(QPoint(22,25),8,8);if(isChecked())p.fillRect(18,21,8,8,col);}
+        else{p.setBrush(isChecked()?ink:tk::text3);p.setPen(Qt::NoPen);p.drawEllipse(QPoint(15,15),4,4);}
+        p.setPen(col);p.setFont(uiFont(15,QFont::DemiBold));
+        p.drawText(rec?43:27,20,p.fontMetrics().elidedText(primary,Qt::ElideRight,width()-(rec?48:30)));
+        p.setPen(tk::text2);p.setFont(rec?uiFont(14):monoFont(13));p.drawText(rec?43:13,41,p.fontMetrics().elidedText(secondary,Qt::ElideRight,width()-(rec?45:14)));
+        if(hasFocus()&&property("keyboardFocus").toBool()){p.setPen(tk::info);p.setBrush(Qt::NoBrush);p.drawRoundedRect(rect().adjusted(1,1,-1,-1),11,11);}
+    }
+};
+ReplayStrip::ReplayStrip(QWidget* parent):QFrame(parent) {
+    setObjectName("strip");setFixedHeight(72);
+    auto* layout=new QHBoxLayout(this);layout->setContentsMargins(23,0,24,1);layout->setSpacing(14);
+    auto* brand=label("Clipsapp","title");brand->setFont(uiFont(22,QFont::Bold));layout->addWidget(brand);layout->addSpacing(41);
+    m_search=new QStackedWidget; m_search->setMaximumWidth(535);m_search->setFixedHeight(41);layout->addWidget(m_search,4);layout->addStretch(1);
+    m_fix=new Button(QStringLiteral("Écran entier"),Button::Secondary,Button::Small);m_fix->setObjectName("replay-capture-screen");layout->addWidget(m_fix);
+    m_retry=new Button("refresh",QString(),Button::Ghost);m_retry->setToolTip(QStringLiteral("Réessayer"));m_retry->setObjectName("replay-retry");layout->addWidget(m_retry);
+    m_openSettings=new Button("settings",QString(),Button::Ghost);m_openSettings->setToolTip(QStringLiteral("Voir les réglages"));m_openSettings->setObjectName("replay-open-settings");layout->addWidget(m_openSettings);
+    auto add=[&](QString name,QWidget*& box,CaptureControl*& button){
+        box=new StatusBox;box->setObjectName(name+"-status");layout->addWidget(box);
+        auto* inside=new QHBoxLayout(box);inside->setContentsMargins(2,2,3,2);inside->setSpacing(0);
+        button=new CaptureControl;button->setObjectName(name+"-switch");inside->addWidget(button,1);return inside;
+    };
+    auto* replay=add("replay",m_status,m_replaySwitch);m_replaySwitch->setAccessibleName("Replay");
+    m_primary=new Button("save",QString(),Button::Ghost);m_primary->setObjectName("replay-primary");m_primary->setFixedSize(44,40);m_primary->setAccessibleName("Sauvegarder le clip");replay->addWidget(m_primary);
+    auto* divider=separator(true);divider->setFixedHeight(36);layout->addWidget(divider);
+    add("record",m_recordStatus,m_recordSwitch);m_recordSwitch->setAccessibleName("Enregistrement");
+    connect(m_replaySwitch,&QCheckBox::clicked,this,[this](bool on){if(on)emit startRequested();else emit stopRequested();refresh();});
+    connect(m_recordSwitch,&QCheckBox::clicked,this,[this]{emit recordRequested();refresh();});
+    connect(m_primary,&QPushButton::clicked,this,&ReplayStrip::saveRequested);
+    connect(m_fix,&QPushButton::clicked,this,&ReplayStrip::fullScreenRequested);
+    connect(m_retry,&QPushButton::clicked,this,&ReplayStrip::startRequested);
+    connect(m_openSettings,&QPushButton::clicked,this,&ReplayStrip::settingsRequested);refresh();
 }
-ReplayStrip::ReplayStrip(QWidget* parent) : QFrame(parent) {
-    setObjectName("strip"); setFixedHeight(60);
-    auto* layout = new QHBoxLayout(this); layout->setSizeConstraint(QLayout::SetNoConstraint); layout->setContentsMargins(18, 0, 16, 1); layout->setSpacing(12); layout->addWidget(new Brand);
-    auto* status = new StatusBox; m_status = status; status->setObjectName("replay-status"); status->setFixedHeight(40);
-    auto* inner = new QHBoxLayout(status); inner->setContentsMargins(36, 0, 14, 0); inner->setSpacing(10);
-    m_texts = new TwoLines; inner->addWidget(m_texts);
-    m_fix = new Button(QStringLiteral("Capturer l'écran entier"), Button::Secondary, Button::Small); m_fix->setObjectName("replay-capture-screen"); inner->addWidget(m_fix); inner->addStretch();
-    m_gauge = new Bar; m_gauge->setFixedWidth(160); inner->addWidget(m_gauge);
-    m_seconds = monoLabel({}, 12, tk::text); m_seconds->setObjectName("replay-seconds"); inner->addWidget(m_seconds);
-    m_bytes = monoLabel({}, 12, tk::text2); inner->addWidget(m_bytes); layout->addWidget(status, 1);
-    // The recording has a box of its own, in red: alone when only it runs, beside the replay otherwise.
-    auto* recordStatus = new StatusBox; m_recordStatus = recordStatus; recordStatus->setObjectName("record-status"); recordStatus->setFixedHeight(40); recordStatus->set(tk::dangerBg, tk::dangerLine, tk::danger, false);
-    auto* recordInner = new QHBoxLayout(recordStatus); recordInner->setContentsMargins(36, 0, 14, 0); recordInner->setSpacing(10);
-    m_recordTexts = new TwoLines; recordInner->addWidget(m_recordTexts, 1);
-    m_recordBytes = monoLabel({}, 12, tk::text2); m_recordBytes->setObjectName("record-bytes"); recordInner->addWidget(m_recordBytes); layout->addWidget(recordStatus, 1); recordStatus->hide();
-    m_record = new Button(QString(), Button::Secondary); m_record->setObjectName("record-toggle"); layout->addWidget(m_record);
-    connect(m_record, &QPushButton::clicked, this, &ReplayStrip::recordRequested);
-    m_primary = new Button(QString(), Button::Primary); m_primary->setObjectName("replay-primary"); layout->addWidget(m_primary);
-    m_secondary = new Button(QString(), Button::Secondary); m_secondary->setObjectName("replay-secondary"); layout->addWidget(m_secondary);
-    connect(m_fix, &QPushButton::clicked, this, &ReplayStrip::fullScreenRequested);
-    connect(m_primary, &QPushButton::clicked, this, [this] {
-        if ((m_view.state == ReplayView::Running || m_view.state == ReplayView::Starting) && m_view.replay) emit saveRequested(); else emit startRequested();
-    });
-    connect(m_secondary, &QPushButton::clicked, this, [this] { if (m_view.state == ReplayView::Error) emit settingsRequested(); else emit stopRequested(); });
-    refresh();
+void ReplayStrip::attachSearch(QWidget* clips,QWidget* shots) {
+    for(auto* w:{clips,shots}){w->setMinimumWidth(120);w->setMaximumWidth(535);static_cast<QStackedWidget*>(m_search)->addWidget(w);}
 }
-void ReplayStrip::apply(const ReplayView& view) { m_view = view; refresh(); }
-void ReplayStrip::resizeEvent(QResizeEvent* event) { QFrame::resizeEvent(event); refresh(); }
-// Full when it fits, compact otherwise: what fits depends on what is shown and on the fonts, not on a fixed width.
-void ReplayStrip::refresh() {
-    // Measured with what was just written: the boxes keep the sizes of what they showed before
-    // until their own layouts are computed again, and the strip would then hesitate between both.
-    const auto needed = [this] { for (auto* box : {m_status, m_recordStatus}) { box->layout()->invalidate(); box->updateGeometry(); } layout()->invalidate(); return layout()->minimumSize().width(); };
-    m_compact = false; fill();
-    if (needed() > width()) { m_compact = true; fill(); needed(); }
+void ReplayStrip::showSearch(bool shots){static_cast<QStackedWidget*>(m_search)->setCurrentIndex(shots?1:0);}
+void ReplayStrip::resizeEvent(QResizeEvent* e){QFrame::resizeEvent(e);refresh();}
+void ReplayStrip::apply(const ReplayView& v){m_view=v;refresh();}
+void ReplayStrip::saved(){
+    m_success=true;refresh();QTimer::singleShot(1350,this,[this]{m_success=false;refresh();});
 }
-void ReplayStrip::fill() {
-    const auto& v = m_view; auto* status = static_cast<StatusBox*>(m_status); auto* texts = static_cast<TwoLines*>(m_texts);
-    // The capture serves the replay, a recording, or both: each has its box, the replay in green, the
-    // recording in red. Only one shows when only one runs; the replay's says so when nothing runs.
-    const bool capturing = v.state == ReplayView::Running || v.state == ReplayView::Starting;
-    const bool replaying = capturing && v.replay, recording = capturing && v.recording, both = replaying && recording;
-    const bool live = v.state == ReplayView::Running && v.replay, warned = v.state == ReplayView::Running && !v.warning.isEmpty();
-    QString title, detail;
-    switch (v.state) {
-    case ReplayView::Idle: title = QStringLiteral("Replay arrêté"); detail = v.blockedReason.isEmpty() ? v.profileSummary : v.blockedReason; status->set(tk::surface, tk::line, tk::muted, true); break;
-    case ReplayView::Starting: title = QStringLiteral("Démarrage du replay…"); detail = v.liveSummary; status->set(tk::surface, tk::line, tk::warn, true); break;
-    case ReplayView::Stopping: title = QStringLiteral("Arrêt de la capture…"); detail = QStringLiteral("Libération de la mémoire"); status->set(tk::surface, tk::line, tk::text3, true); break;
-    case ReplayView::Error: title = QStringLiteral("Le replay s'est arrêté"); detail = v.error; status->set(tk::dangerBg, tk::dangerLine, tk::danger, false); break;
-    case ReplayView::Running:
-        if (!v.replay) { title = QStringLiteral("Replay arrêté"); detail = v.liveSummary; status->set(tk::surface, tk::line, tk::muted, true); }
-        else if (warned) { title = QStringLiteral("Replay actif · ") + v.warningTitle; detail = v.warning; status->set(tk::warnBg, tk::warnLine, tk::warn, false); }
-        else { title = QStringLiteral("Replay actif"); detail = v.saving ? QStringLiteral("Écriture du clip sur le disque…") : v.liveSummary; status->set(tk::liveBg, tk::liveLine, tk::accent, false); }
-        break;
-    }
-    m_status->setVisible(!recording || replaying);
-    texts->set(title, m_compact ? QString() : detail); m_status->setToolTip(m_compact || v.state == ReplayView::Error ? detail : QString());
-    // Capturing the whole screen restarts the capture: during a recording, it would cut the file in two.
-    m_fix->setVisible(live && warned && v.canFixWarning && !m_compact && !recording);
-    // A warning needs the room, and so does a recording beside it: their sentences come before the size of the buffer.
-    const bool brief = m_compact || warned || both;
-    m_gauge->setVisible(live); m_seconds->setVisible(live); m_bytes->setVisible(live && !brief); m_gauge->setFixedWidth(brief ? 72 : 140);
-    if (warned && live) m_status->setToolTip(detail);
-    if (live) {
-        const double capacity = std::max(1.0, v.capacity); const bool full = v.seconds >= capacity - 0.75; const int seconds = int(std::min(capacity, std::floor(v.seconds + (full ? 0.75 : 0))));
-        m_gauge->setValue(full ? 1 : v.seconds / capacity); m_gauge->setColors(warned ? tk::warn : QColor());
-        m_seconds->setText(brief ? QStringLiteral("%1 s").arg(seconds) : full ? QStringLiteral("%1 s prêtes").arg(seconds) : QStringLiteral("%1 s sur %2 s").arg(seconds).arg(int(capacity)));
-        m_bytes->setText(mebibytes(v.bytes) + (v.onDisk ? QStringLiteral(" sur disque") : QString()));
-    }
-    // The recording: its length, its weight; alone, it also carries what the capture has to say.
-    m_recordStatus->setVisible(recording);
-    // Beside the replay it keeps the width of its clock and its weight; the replay's box gives way.
-    // Beside the replay, its clock and weight go on its second line, or after a short name when the window is narrow.
-    const int besideWidth = m_compact ? 150 : 172;
-    m_recordStatus->setMinimumWidth(both ? besideWidth : 0); m_recordStatus->setMaximumWidth(both ? besideWidth : QWIDGETSIZE_MAX);
-    if (recording) {
-        const int total = int(v.recordingSeconds);
-        const auto clock = QStringLiteral("%1:%2:%3").arg(total / 3600, 2, 10, QLatin1Char('0')).arg(total / 60 % 60, 2, 10, QLatin1Char('0')).arg(total % 60, 2, 10, QLatin1Char('0'));
-        const bool starting = v.state == ReplayView::Starting; auto* recordTexts = static_cast<TwoLines*>(m_recordTexts);
-        const QString recordDetail = warned ? v.warningTitle + QStringLiteral(" : ") + v.warning : v.liveSummary;
-        if (starting) recordTexts->set(both ? QStringLiteral("Démarrage…") : QStringLiteral("Démarrage de l'enregistrement…"), {});
-        else if (both) recordTexts->set(m_compact ? QStringLiteral("Enr. ") + clock : QStringLiteral("Enregistrement"), m_compact ? QString() : clock + QStringLiteral(" · ") + mebibytes(v.recordingBytes));
-        else recordTexts->set(QStringLiteral("Enregistrement · ") + clock, m_compact ? QString() : recordDetail);
-        m_recordBytes->setText(mebibytes(v.recordingBytes)); m_recordBytes->setVisible(!starting && !both);
-        m_recordStatus->setToolTip(both ? QStringLiteral("Enregistrement en cours depuis %1 · %2").arg(clock, mebibytes(v.recordingBytes)) : warned ? recordDetail : QString());
-    }
-    const bool saveRole = replaying;
-    if (saveRole) {
-        m_primary->setIconName(QStringLiteral("save")); m_primary->setText(v.saving ? QStringLiteral("Sauvegarde…") : m_compact ? QStringLiteral("Sauvegarder") : QStringLiteral("Sauvegarder le clip"));
-        m_primary->setKbd(m_compact || both ? QString() : shortcutText(v.hotkey, QStringLiteral(" "))); m_primary->setEnabled(v.canSave && !v.saving);
-        const auto saveKey = shortcutText(v.hotkey);
-        m_primary->setToolTip(v.state == ReplayView::Starting ? QStringLiteral("Le replay démarre") : v.saving ? QStringLiteral("Un clip est en cours d'écriture") : !v.canSave ? QStringLiteral("Le buffer attend sa première image") : both && !saveKey.isEmpty() ? QStringLiteral("Sauvegarder le clip (%1)").arg(saveKey) : QString());
-    } else {
-        m_primary->setKbd({}); m_primary->setIconName(v.state == ReplayView::Error ? QStringLiteral("refresh") : QStringLiteral("rec"));
-        m_primary->setText(v.state == ReplayView::Error ? QStringLiteral("Réessayer") : m_compact && recording ? QStringLiteral("Replay") : QStringLiteral("Démarrer le replay"));
-        m_primary->setEnabled(v.canStart && v.state != ReplayView::Stopping); m_primary->setToolTip(v.canStart ? QString() : v.blockedReason);
-    }
-    m_secondary->setVisible(saveRole || v.state == ReplayView::Error);
-    if (v.state == ReplayView::Error) { m_secondary->setIconName({}); m_secondary->setText(QStringLiteral("Voir les réglages")); }
-    else if (v.state == ReplayView::Starting) { m_secondary->setIconName({}); m_secondary->setText(QStringLiteral("Annuler")); }
-    // It says what it stops: beside a recording, there are two things that could be.
-    else { m_secondary->setIconName(QStringLiteral("stop")); m_secondary->setText(m_compact ? QStringLiteral("Replay") : QStringLiteral("Arrêter replay")); m_secondary->setToolTip(QStringLiteral("Arrêter le replay")); }
-    // Recording: one button that starts it, the replay with it if needed, and stops it.
-    m_record->setVisible(v.canRecord && v.state != ReplayView::Error && v.state != ReplayView::Stopping);
-    // In red while it records, like its box: it is not mistaken for the replay's stop.
-    m_record->setIconName(v.recording ? QStringLiteral("stop") : QStringLiteral("rec")); m_record->setVariant(v.recording ? Button::Danger : Button::Secondary);
-    m_record->setText(m_compact ? QString() : v.recording ? QStringLiteral("Arrêter l'enregistrement") : QStringLiteral("Enregistrer"));
-    // Its key is written while the replay does not run; beside the replay, the room goes to the replay's own key.
-    m_record->setKbd(m_compact || replaying ? QString() : shortcutText(v.recordHotkey, QStringLiteral(" ")));
-    const auto recordKey = shortcutText(v.recordHotkey);
-    m_record->setToolTip((v.recording ? QStringLiteral("Arrêter l'enregistrement et garder le fichier") : QStringLiteral("Enregistrer tout, sans limite de durée, jusqu'à l'arrêt")) + (recordKey.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(recordKey)));
-    m_record->setEnabled(v.state != ReplayView::Idle || v.canStart);
-    m_record->updateGeometry(); m_primary->updateGeometry(); m_secondary->updateGeometry();
+void ReplayStrip::refresh(){
+    const auto& v=m_view;
+    const bool running=v.state==ReplayView::Running,starting=v.state==ReplayView::Starting,stopping=v.state==ReplayView::Stopping,failed=v.state==ReplayView::Error;
+    const bool replay=(running||starting)&&v.replay,record=(running||starting)&&v.recording;
+    const bool warn=replay&&!v.warning.isEmpty();
+    const auto span=clockText(std::min(int(v.seconds+.25),int(v.capacity)))+" / "+clockText(int(v.capacity));
+    m_replaySwitch->display(replay,failed?"Replay indisponible":stopping?QStringLiteral("Arrêt…"):replay?(starting?QStringLiteral("Démarrage…"):warn?"Replay · !":"Replay actif"):QStringLiteral("Replay arrêté"),
+        failed?v.error:replay?span:clockText(0)+" / "+clockText(int(v.capacity)),warn?tk::warn:tk::accent);
+    m_replaySwitch->setEnabled(!stopping&&(replay||v.canStart));
+    m_replaySwitch->setToolTip(tip(starting&&replay?QStringLiteral("Annuler le démarrage du replay"):replay?QStringLiteral("Arrêter le replay"):QStringLiteral("Démarrer le replay"),failed?v.error:warn?v.warning:replay?v.liveSummary:v.canStart?v.profileSummary:v.blockedReason,{}, {},v.cadenceHint));
+    m_primary->setIconName(m_success?"check":v.saving?"clock":"save");m_primary->setTextColor(tk::accent);
+    m_primary->setEnabled(running&&replay&&v.canSave&&!v.saving);
+    m_primary->setToolTip(tip("Sauvegarder le clip",!replay?QStringLiteral("Démarrez le replay pour sauvegarder un clip."):v.saving?QStringLiteral("Écriture en cours…"):!v.canSave?QStringLiteral("En attente de la première image"):QString(),{},v.hotkey));
+    m_recordStatus->setVisible(v.canRecord);
+    m_recordSwitch->display(record,"Enregistrement",record?clockText(int(v.recordingSeconds),true):QStringLiteral("Arrêté"),tk::danger);
+    m_recordSwitch->setEnabled(!failed&&!stopping&&(v.state!=ReplayView::Idle||v.canStart));
+    m_recordSwitch->setToolTip(tip(record?QStringLiteral("Arrêter et sauvegarder l’enregistrement"):QStringLiteral("Démarrer l’enregistrement"),record?QString::number(v.recordingBytes/1048576)+" Mio":QString(),{},v.recordHotkey));
+    m_fix->setVisible(warn&&v.canFixWarning);m_retry->setVisible(failed);m_retry->setEnabled(v.canStart);m_openSettings->setVisible(failed);
 }
 }

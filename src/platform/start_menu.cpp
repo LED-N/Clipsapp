@@ -1,4 +1,6 @@
 #include "start_menu.h"
+#include "core/i18n.h"
+#include "core/variant.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -10,7 +12,7 @@
 #endif
 
 namespace clipsapp {
-QString startMenuShortcut(const QString& programsDirectory) { return QDir(programsDirectory).filePath(QStringLiteral("Clipsapp.lnk")); }
+QString startMenuShortcut(const QString& programsDirectory) { return QDir(programsDirectory).filePath(appName() + QStringLiteral(".lnk")); }
 bool startMenuShortcutWorks(const QString& programsDirectory) {
     const auto target = QFileInfo(startMenuShortcut(programsDirectory)).symLinkTarget();
     return !target.isEmpty() && QFile::exists(target);
@@ -19,11 +21,11 @@ bool setStartMenuShortcut(const QString& programsDirectory, const QString& execu
     const auto path = startMenuShortcut(programsDirectory);
     // A shortcut is replaced rather than edited: the folder of the application may have moved.
     if (QFileInfo(path).isSymLink() || QFile::exists(path)) {
-        if (!QFile::remove(path)) { error = QStringLiteral("Le raccourci du menu Démarrer n'a pas pu être retiré."); return false; }
+        if (!QFile::remove(path)) { error = trText("Le raccourci du menu Démarrer n'a pas pu être retiré."); return false; }
     }
     if (!present) return true;
     if (programsDirectory.isEmpty() || !QDir().mkpath(programsDirectory) || !QFile::link(QDir::toNativeSeparators(executable), path)) {
-        error = QStringLiteral("Le raccourci du menu Démarrer n'a pas pu être créé."); return false;
+        error = trText("Le raccourci du menu Démarrer n'a pas pu être créé."); return false;
     }
     if (!icon.isEmpty()) setShortcutIcon(path, icon);
     return true;

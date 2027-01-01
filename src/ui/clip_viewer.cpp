@@ -23,7 +23,6 @@
 
 namespace clipsapp {
 namespace {
-QString clock(qint64 ms) { const auto seconds = std::max<qint64>(0, ms) / 1000; return QString("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, QLatin1Char('0')); }
 // A click anywhere on the bar goes there at once, and the handle follows the pointer.
 // The wheel is left to the viewer: over any part of the screen it sets the volume.
 class JumpSlider final : public QSlider {
@@ -42,9 +41,15 @@ private:
     }
 };
 }
-ClipViewer::ClipViewer(QWidget* owner) : QWidget(owner, Qt::Window | Qt::FramelessWindowHint), m_player(this), m_owner(owner) {
-    setObjectName("clip-viewer"); setWindowTitle(QStringLiteral("Clipsapp")); setWindowModality(Qt::ApplicationModal); setAttribute(Qt::WA_OpaquePaintEvent);
-    setFocusPolicy(Qt::StrongFocus); setMouseTracking(true); followVisibility(this, owner);
+// Over the window of the application when it has one: a window of its own would be a second
+// Clipsapp in the list of windows Discord can share.
+ClipViewer::ClipViewer(QWidget* owner) : QWidget(owner ? owner->window() : nullptr, owner ? Qt::WindowFlags() : Qt::Window | Qt::FramelessWindowHint), m_player(this), m_owner(owner),
+    m_cover(new WindowCover(this, [this] { finish(); })) {
+    setObjectName("clip-viewer"); setWindowTitle(QStringLiteral("Clipsapp")); setAttribute(Qt::WA_OpaquePaintEvent);
+    // Modal only as a window of its own. Inside the main window, a modal viewer, given its own window
+    // on screen, would block the main window and every key and click with it, its own included.
+    if (isWindow()) setWindowModality(Qt::ApplicationModal);
+    setFocusPolicy(Qt::StrongFocus); setMouseTracking(true); hide();
     setThemedStyleSheet(this, QStringLiteral("QFrame#viewerBar { background: {veil}; border: none; }"));
     auto* top = new QFrame(this); top->setObjectName("viewerBar"); m_top = top; auto* topLayout = new QHBoxLayout(top); topLayout->setContentsMargins(20, 0, 12, 0); topLayout->setSpacing(12);
     m_title = new ElideLabel({}, "clip", Qt::ElideMiddle); m_title->setObjectName("viewer-title"); m_title->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed); topLayout->addWidget(m_title);
@@ -108,7 +113,8 @@ ClipViewer::~ClipViewer() { disconnect(&m_player, nullptr, this, nullptr); keepA
 void ClipViewer::open(const QStringList& playlist, int index, std::optional<ClipEdit> edit, qint64 startMs) {
     if (playlist.isEmpty()) return;
     m_playlist = playlist; m_edit = std::move(edit); m_start = startMs; m_open = true;
-    if (testAttribute(Qt::WA_DontShowOnScreen) || property("windowed").toBool()) show();
+    if (!isWindow()) m_cover->show();
+    else if (testAttribute(Qt::WA_DontShowOnScreen) || property("windowed").toBool()) show();
     else {
         // The screen the application is on, whole: no frame, no title bar.
         auto* screen = m_owner ? m_owner->screen() : QGuiApplication::primaryScreen();
@@ -129,7 +135,7 @@ void ClipViewer::load(int index) {
     const auto path = currentPath(); m_title->setFullText(QFileInfo(path).completeBaseName());
     m_count->setText(QStringLiteral("%1 sur %2").arg(index + 1).arg(m_playlist.size())); m_count->setVisible(m_playlist.size() > 1);
     m_previous->setVisible(m_playlist.size() > 1); m_next->setVisible(m_playlist.size() > 1); m_previous->setEnabled(index > 0); m_next->setEnabled(index + 1 < m_playlist.size());
-    { QSignalBlocker blocker(m_seek); m_seek->setRange(0, 0); } m_time->setText(clock(0)); m_total->setText(clock(0));
+    { QSignalBlocker blocker(m_seek); m_seek->setRange(0, 0); } m_time->setText(clockText(0)); m_total->setText(clockText(0));
     m_direct = false; if (m_surface) { m_surface->hide(); m_surface->clear(); }
     auto* surface = VideoSurface::usable(this) ? m_surface : nullptr; m_player.setFrameSink(surface ? [surface](const GpuFrame& frame) { surface->present(frame); } : std::function<void(const GpuFrame&)>());
     m_player.setPresentation(deviceSize()); m_player.load(path);
@@ -142,7 +148,7 @@ void ClipViewer::finish() {
     m_open = false; const auto path = currentPath(); const auto position = m_player.snapshot().positionMs;
     qApp->removeEventFilter(this); m_hide.stop(); keepAwake(false); m_player.close(); m_image = {}; m_index = -1; m_direct = false;
     // The surface and the device behind it hold a good deal of memory: they are made again for the next clip.
-    m_player.setFrameSink({}); delete std::exchange(m_surface, nullptr); hide(); setCursor(Qt::ArrowCursor);
+    m_player.setFrameSink({}); delete std::exchange(m_surface, nullptr); hide(); m_cover->release(); setCursor(Qt::ArrowCursor);
     emit closed(path, position);
 }
 void ClipViewer::updatePlayer() {
@@ -153,7 +159,7 @@ void ClipViewer::updatePlayer() {
         m_ready = true; m_frame = state.info.size; m_current = m_edit && validateEdit(state.info, *m_edit).isEmpty() ? *m_edit : defaultEdit(state.info, m_mixFor ? m_mixFor(state.info.path) : m_mix);
         m_player.setEdit(m_current); if (m_start > m_current.startMs) m_player.seek(m_start);
         { QSignalBlocker blocker(m_seek); m_seek->setRange(0, int(std::max<qint64>(1, m_current.endMs - m_current.startMs))); }
-        m_total->setText(clock(m_current.endMs - m_current.startMs)); m_player.setPlaying(true); emit viewed(currentPath()); return;
+        m_total->setText(clockText(m_current.endMs - m_current.startMs)); m_player.setPlaying(true); emit viewed(currentPath()); return;
     }
     if (!state.image.isNull() && state.image.cacheKey() != m_imageKey) { m_image = state.image; m_imageKey = state.image.cacheKey(); update(); }
     if (m_surface && state.direct && m_surface->lost()) { VideoSurface::giveUp(); m_surface->hide(); m_direct = false; const int index = m_index; QMetaObject::invokeMethod(this, [this, index] { if (m_open && index == m_index) load(index); }, Qt::QueuedConnection); return; }
@@ -162,7 +168,7 @@ void ClipViewer::updatePlayer() {
     keepAwake(state.playing);
     const int position = int(std::clamp<qint64>(state.positionMs - m_current.startMs, 0, m_seek->maximum()));
     if (!m_seek->isSliderDown() && m_seek->value() != position) { QSignalBlocker blocker(m_seek); m_seek->setValue(position); }
-    if (const auto text = clock(position); m_time->text() != text) m_time->setText(text);
+    if (const auto text = clockText(position); m_time->text() != text) m_time->setText(text);
     if (const auto text = state.playing ? QStringLiteral("Pause") : QStringLiteral("Lire"); m_play->text() != text) { m_play->setText(text); m_play->setIconName(state.playing ? QStringLiteral("pause") : QStringLiteral("play")); }
     if (!state.playing && !state.loading && m_top->isHidden()) setControlsVisible(true);
 }
@@ -202,8 +208,12 @@ void ClipViewer::resizeEvent(QResizeEvent*) {
 // Moved to a screen with another scale: the images are made again for its pixels.
 bool ClipViewer::event(QEvent* event) {
     if (event->type() == QEvent::DevicePixelRatioChange && m_open && m_index >= 0) { m_player.setPresentation(deviceSize()); placeSurface(); update(); }
+    // The keys are the viewer's: the shortcuts of the window below (the editor's Espace, Ctrl F) wait.
+    if (event->type() == QEvent::ShortcutOverride && m_open) { event->accept(); return true; }
     return QWidget::event(event);
 }
+// Tab stays here rather than reaching the window below.
+bool ClipViewer::focusNextPrevChild(bool next) { return m_open || QWidget::focusNextPrevChild(next); }
 void ClipViewer::paintEvent(QPaintEvent*) {
     QPainter painter(this);
     if (m_image.isNull()) {
@@ -232,7 +242,8 @@ void ClipViewer::keyPressEvent(QKeyEvent* event) {
     case Qt::Key_Home: if (m_ready) m_player.seek(m_current.startMs); break;
     case Qt::Key_PageUp: case Qt::Key_Up: jump(m_index - 1); break;
     case Qt::Key_PageDown: case Qt::Key_Down: jump(m_index + 1); break;
-    default: QWidget::keyPressEvent(event);
+    // Inside the window of the application, a key the viewer does not use goes no further.
+    default: if (isWindow()) QWidget::keyPressEvent(event); else event->accept();
     }
 }
 // A click on the picture plays or pauses, as Espace does; on the bars it belongs to their controls.
@@ -249,7 +260,7 @@ void ClipViewer::wheelEvent(QWheelEvent* event) {
 }
 void ClipViewer::closeEvent(QCloseEvent* event) { finish(); event->accept(); }
 bool ClipViewer::eventFilter(QObject* watched, QEvent* event) {
-    if (event->type() == QEvent::MouseMove && m_open) { auto* widget = qobject_cast<QWidget*>(watched); if (widget && widget->window() == this) wake(); }
+    if (event->type() == QEvent::MouseMove && m_open) { auto* widget = qobject_cast<QWidget*>(watched); if (widget && (widget == this || isAncestorOf(widget))) wake(); }
     return QWidget::eventFilter(watched, event);
 }
 }

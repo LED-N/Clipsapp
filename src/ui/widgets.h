@@ -27,18 +27,34 @@ QHBoxLayout* centered(QWidget* widget);
 QMenu* popupMenu(QWidget* parent);
 // Tests run the window off screen; its dialogs and menus must follow it there.
 void followVisibility(QWidget* child, const QWidget* parent);
+// A full screen view shown inside the window of the application rather than in a window of its
+// own: Clipsapp stays a single window in the list of those Discord can share, and a stream of that
+// window shows the view. The view covers the whole window, raised above the clip the editor may
+// show, and the window takes the whole screen until the view lets it go, then gets its state back.
+// Closed from Windows (Alt F4), or hidden, the window first asks the view to leave.
+class WindowCover final : public QObject {
+public:
+    WindowCover(QWidget* view, std::function<void()> leave);
+    void show();
+    void release();
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+private:
+    QWidget* m_view; std::function<void()> m_leave; QPointer<QWidget> m_window;
+    Qt::WindowStates m_state; bool m_full = false, m_wasHidden = false;
+};
 
 class Button : public QPushButton {
 public:
-    enum Variant { Secondary, Primary, Ghost, Danger, DangerSolid, Segment, Tool };
+    enum Variant { Secondary, Primary, Ghost, Danger, DangerSolid, Segment, Tool, Round };
     enum Size { Small, Medium, Large };
     explicit Button(const QString& text = {}, Variant variant = Secondary, Size size = Medium, QWidget* parent = nullptr);
     Button(const QString& iconName, const QString& text, Variant variant = Secondary, Size size = Medium, QWidget* parent = nullptr);
     void setVariant(Variant variant) { m_variant = variant; update(); }
-    void setIconName(const QString& name) { m_icon = name; updateGeometry(); update(); }
+    void setIconName(const QString& name) { if (m_icon != name) { m_icon = name; updateGeometry(); update(); } }
     void setTrailingIcon(const QString& name) { m_trailing = name; updateGeometry(); update(); }
     void setKbd(const QString& keys) { m_kbd = keys; updateGeometry(); update(); }
-    void setTextColor(const QColor& color) { m_color = color; update(); }
+    void setTextColor(const QColor& color) { if (m_color != color) { m_color = color; update(); } }
     // Label on the left, trailing icon on the right, as a list opener.
     void setSpread(bool spread) { m_spread = spread; update(); }
     void setPadding(int padding) { m_padding = padding; updateGeometry(); update(); }
@@ -62,7 +78,7 @@ public:
     explicit Tag(const QString& text = {}, Variant variant = Neutral, QWidget* parent = nullptr);
     void set(const QString& text, Variant variant) { m_text = text; m_variant = variant; updateGeometry(); update(); }
     void setText(const QString& text) { set(text, m_variant); }
-    void setIconName(const QString& name) { m_icon = name; updateGeometry(); update(); }
+    void setIconName(const QString& name) { if (m_icon != name) { m_icon = name; updateGeometry(); update(); } }
     QString text() const { return m_text; }
     Variant variant() const { return m_variant; }
     QSize sizeHint() const override { return measure(m_text, !m_icon.isEmpty()); }
@@ -105,7 +121,7 @@ public:
     explicit Tile(const QString& title, const QString& subtitle = {}, QWidget* parent = nullptr);
     void setTitle(const QString& title) { m_title = title; update(); }
     void setSubtitle(const QString& subtitle) { m_subtitle = subtitle; updateGeometry(); update(); }
-    void setIconName(const QString& name) { m_icon = name; updateGeometry(); update(); }
+    void setIconName(const QString& name) { if (m_icon != name) { m_icon = name; updateGeometry(); update(); } }
     void setShape(QSizeF size, Shape shape) { m_shapeSize = size; m_shape = shape; update(); }
     void setPicture(const QString& iconName, bool dashed) { m_picture = true; m_pictureIcon = iconName; m_pictureDashed = dashed; updateGeometry(); update(); }
     void setCentered(bool centered) { m_centered = centered; update(); }
@@ -128,6 +144,10 @@ public:
     explicit Segmented(QWidget* parent = nullptr);
     void addOption(const QString& text, const QString& iconName = {});
     void setOptionText(int index, const QString& text);
+    // An option that cannot be chosen for now, the others staying available.
+    void setOptionEnabled(int index, bool enabled);
+    // The room around the name of each option, for names that have to fit side by side.
+    void setOptionPadding(int padding);
     int currentIndex() const { return m_current; }
     void setCurrentIndex(int index);
     void setDark(bool dark) { m_dark = dark; update(); }
@@ -215,15 +235,6 @@ protected:
 private:
     QString m_icon;
 };
-class TabButton : public QPushButton {
-public:
-    TabButton(const QString& iconName, const QString& text, QWidget* parent = nullptr);
-    QSize sizeHint() const override;
-protected:
-    void paintEvent(QPaintEvent*) override;
-private:
-    QString m_icon;
-};
 
 class ChoiceBox : public QComboBox {
 public:
@@ -241,6 +252,8 @@ public:
     QValidator::State validate(QString& input, int& position) const override;
 };
 QString timeText(qint64 milliseconds);
+// « 1:05 »: minutes and whole seconds, never below zero.
+QString clockText(qint64 milliseconds);
 
 class Banner : public QFrame {
 public:
@@ -270,7 +283,10 @@ protected:
     void paintEvent(QPaintEvent*) override;
     void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
+    bool event(QEvent* event) override;
 private:
+    // The height of what the dialog holds, at the width the dialog has.
+    void fitHeight();
     QVBoxLayout* m_header; QVBoxLayout* m_body; QHBoxLayout* m_footer; QHBoxLayout* m_footerLeft; QHBoxLayout* m_headingRow;
     QLabel* m_title = nullptr; QLabel* m_subtitle = nullptr; QPointer<QWidget> m_scrim; bool m_aside = false;
 };
@@ -285,7 +301,8 @@ public:
     enum Kind { Ok, Info, Warn, Error };
     explicit ToastHost(QWidget* area);
     // Success and information leave by themselves unless "lasting": a result the user may come back to later stays.
-    void show(Kind kind, const QString& title, const QString& text = {}, QList<ToastAction> actions = {}, const QString& iconName = {}, bool lasting = false);
+    // "leavesAfterMs": any kind leaves by itself after this long, unless the pointer rests on it.
+    QWidget* show(Kind kind, const QString& title, const QString& text = {}, QList<ToastAction> actions = {}, const QString& iconName = {}, bool lasting = false, int leavesAfterMs = 0);
     void setBottomInset(int inset) { m_inset = inset; layout(); }
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;

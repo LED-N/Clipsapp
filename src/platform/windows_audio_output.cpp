@@ -1,4 +1,6 @@
 #include "media/audio_output.h"
+#include "core/i18n.h"
+#include "platform/windows_com.h"
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -9,14 +11,8 @@
 namespace clipsapp {
 namespace {
 void check(HRESULT code) {
-    if (FAILED(code)) throw std::runtime_error(QStringLiteral("Lecture audio indisponible (Windows 0x%1)").arg(quint32(code), 8, 16, QLatin1Char('0')).toStdString());
+    if (FAILED(code)) throw std::runtime_error(trText("Lecture audio indisponible (Windows 0x%1)").arg(quint32(code), 8, 16, QLatin1Char('0')).toStdString());
 }
-template<class T> struct Com {
-    T* p = nullptr;
-    ~Com() { if (p) p->Release(); }
-    T** out() { return &p; }
-    T* operator->() const { return p; }
-};
 }
 struct AudioOutput::Impl {
     bool apartment = false, started = false;
@@ -28,10 +24,8 @@ struct AudioOutput::Impl {
     qint64 submitted = 0;
     ~Impl() {
         if (client.p) client->Stop();
-        if (render.p) { render.p->Release(); render.p = nullptr; }
-        if (client.p) { client.p->Release(); client.p = nullptr; }
-        if (device.p) { device.p->Release(); device.p = nullptr; }
-        if (enumerator.p) { enumerator.p->Release(); enumerator.p = nullptr; }
+        // Released before the apartment closes, in this order.
+        render.reset(); client.reset(); device.reset(); enumerator.reset();
         if (apartment) CoUninitialize();
     }
 };

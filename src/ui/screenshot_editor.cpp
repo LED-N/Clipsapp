@@ -51,7 +51,7 @@ QString ScreenshotEditor::copyPath(const QString& original, const QString& word)
 }
 ScreenshotEditor::ScreenshotEditor(QWidget* parent) : QWidget(parent), m_saving(new QFutureWatcher<QString>(this)) {
     setObjectName("screenshotEditor");
-    setThemedStyleSheet(this, QStringLiteral("QWidget#screenshotInspector { background: {rail}; }"));
+    setThemedStyleSheet(this, QStringLiteral("QWidget#screenshotInspector { background: {surface}; border: 1px solid {line}; border-radius: 12px; }"));
     auto* root = new QVBoxLayout(this); root->setContentsMargins(0, 0, 0, 0); root->setSpacing(0);
     // The header of the clip editor, with what a picture needs.
     auto* header = new QWidget; header->setFixedHeight(52); auto* top = new QHBoxLayout(header); top->setContentsMargins(16, 0, 16, 0); top->setSpacing(10);
@@ -62,7 +62,7 @@ ScreenshotEditor::ScreenshotEditor(QWidget* parent) : QWidget(parent), m_saving(
     m_rename = new Button(QStringLiteral("edit"), QString(), Button::Ghost, Button::Small); m_rename->setObjectName("screenshot-rename-button"); m_rename->setToolTip(QStringLiteral("Renommer le screenshot (F2)")); m_rename->setAccessibleName(QStringLiteral("Renommer le screenshot")); top->addWidget(m_rename);
     m_gameTag = new Tag; m_gameTag->setIconName(QStringLiteral("tag")); m_gameTag->hide(); top->addWidget(m_gameTag); top->addStretch(1);
     m_reveal = new Button(QStringLiteral("folder"), QString(), Button::Ghost); m_reveal->setObjectName("screenshot-reveal"); m_reveal->setToolTip(QStringLiteral("Afficher dans le dossier")); m_reveal->setAccessibleName(m_reveal->toolTip()); top->addWidget(m_reveal);
-    m_copy = new Button(QStringLiteral("copy"), QStringLiteral("Copier l'image")); m_copy->setObjectName("screenshot-copy"); m_copy->setToolTip(QStringLiteral("Pour la coller dans Discord ou ailleurs (Ctrl C)"));
+    m_copy = new Button(QStringLiteral("copy"), QStringLiteral("Copier l'image")); m_copy->setObjectName("screenshot-copy"); m_copy->setToolTip(tip(QStringLiteral("Copier l'image"), QStringLiteral("Pour la coller dans Discord ou ailleurs."), {}, QStringLiteral("Ctrl C")));
     m_save = new Button(QStringLiteral("save"), QStringLiteral("Enregistrer le recadrage"), Button::Primary); m_save->setObjectName("screenshot-save");
     root->addWidget(header); root->addWidget(separator());
 
@@ -127,7 +127,7 @@ ScreenshotEditor::ScreenshotEditor(QWidget* parent) : QWidget(parent), m_saving(
     }
     origin->addLayout(facts); layout->addStretch();
     // At the bottom of the side, as in the clip editor: what is kept, then what goes.
-    m_trash = new Button(QStringLiteral("trash"), QStringLiteral("Mettre à la corbeille"), Button::Danger); m_trash->setObjectName("screenshot-trash"); m_trash->setToolTip(QStringLiteral("Raccourci : Suppr")); m_trash->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed); 
+    m_trash = new Button(QStringLiteral("trash"), QStringLiteral("Mettre à la corbeille"), Button::Danger); m_trash->setObjectName("screenshot-trash"); m_trash->setToolTip(QStringLiteral("Mettre à la corbeille (Suppr)")); m_trash->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     auto* actions = new QVBoxLayout; actions->setSpacing(8);
     for (auto* action : {m_save, m_copy, m_trash}) { action->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed); actions->addWidget(action); }
     layout->addLayout(actions);

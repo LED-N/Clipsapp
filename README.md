@@ -1,95 +1,134 @@
 <p align="center">
-  <img src=".github/banner.png" alt="Clipsapp : vos meilleurs moments, enregistrés et rangés sur votre PC" width="100%">
+  <strong>English</strong> · <a href="README.fr.md" lang="fr">Français</a> &nbsp; · &nbsp; <a href="#installation">Installation</a> · <a href="#shortcuts">Shortcuts</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/LED-N/Clipsapp/releases/latest"><img src="https://img.shields.io/github/v/release/LED-N/Clipsapp?style=flat-square&label=version&color=6FE3B4&labelColor=14181E" alt="Dernière version"></a>
-  <a href="https://github.com/LED-N/Clipsapp/releases"><img src="https://img.shields.io/github/downloads/LED-N/Clipsapp/total?style=flat-square&label=t%C3%A9l%C3%A9chargements&color=6FE3B4&labelColor=14181E" alt="Téléchargements"></a>
-  <img src="https://img.shields.io/badge/Windows-11%20%C2%B7%2064%20bits-6FE3B4?style=flat-square&labelColor=14181E" alt="Windows 11, 64 bits">
+  <a href="#demo"><img src=".github/readme/cover-en.jpg" width="100%" alt="Clipsapp 1.0 — Your clips, on your PC. Watch the 35-second demo."></a>
 </p>
 
-<h3 align="center">
-  <a href="https://github.com/LED-N/Clipsapp/releases/latest/download/Clipsapp-windows-x64.zip">⬇ Télécharger Clipsapp pour Windows</a>
-</h3>
+<p align="center">
+  <a href="https://github.com/LED-N/Clipsapp/releases/latest/download/Clipsapp-Setup-x64.exe"><img src=".github/readme/install-en.png" width="340" alt="Download the Clipsapp installer for Windows x64"></a>
+  <br><sub>Windows 10 22H2 / 11 · x64 &nbsp; · &nbsp; <a href="https://github.com/LED-N/Clipsapp/releases/latest">Release notes and checksums</a></sub>
+</p>
 
-Clipsapp garde les dernières secondes de votre écran pendant que vous jouez : un raccourci, et le moment devient un clip. Il enregistre aussi une partie entière, prend des screenshots, range le tout par jeu, et sert ensuite à retrouver, couper et envoyer vos clips sur Discord.
+Turn on **Replay** before you play. After a great save or a close finish, press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F10</kbd>. **Clipsapp** saves the last minute to a folder on your PC and keeps recording the next one. No account required.
 
-Il existe pour une raison simple : réunir dans une seule application légère le replay, à la manière d'OBS, et le rangement des clips, à la manière de SteelSeries Moments. Sans suite logicielle autour, sans compte, sans publicité et sans télémétrie.
+## Demo
 
-## En bref
+https://github.com/user-attachments/assets/d2c26e8a-2197-4f99-99c9-c1e8896f1c80
 
-| Raccourci | Ce qu'il fait |
-|---|---|
-| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F10</kbd> | Sauvegarde les dernières secondes du replay en clip |
-| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F9</kbd> | Lance l'enregistrement, et l'arrête |
-| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F11</kbd> | Prend un screenshot en qualité native |
+## Find last night’s play
 
-Les trois fonctionnent pendant que le jeu est au premier plan, et se changent dans **Réglages → Capture**.
+Choose **Yesterday** or a game. Hover over a thumbnail to check the action, then double-click to edit. Remember a play but forgot the filename? Search for a word from a bookmark.
 
-## Replay et enregistrement
+[![Seven clips grouped by date. Temple ace is selected, with its preview and bookmarks below.](.github/readme/library-en.png)](.github/readme/library-en.png)
 
-<p align="center"><img src=".github/readme-capture.png" alt="Le replay et l'enregistrement, chacun avec sa barre" width="100%"></p>
+## From 30 seconds to 12
 
-- **Replay** : de 15 secondes à 10 minutes gardées en continu, prêtes à devenir un clip d'un raccourci. Il peut démarrer avec Windows, ou seulement quand un de vos jeux est ouvert, et s'arrêter tout seul après lui.
-- **Enregistrement** : une partie entière, sans limite de durée, lancée et arrêtée d'un même raccourci. Il tourne seul ou à côté du replay : chacun a sa barre, verte pour le replay, rouge pour l'enregistrement, et vous pouvez toujours sauvegarder des clips pendant ce temps. Le fichier reste lisible même si le PC s'arrête en cours de route.
-- **Qualité en trois choix** : la résolution (1080p, 1440p ou 4K), la fréquence (30 à 144 images par seconde), puis un préréglage Léger, Équilibré ou Haut qui s'y adapte, avec le poids d'un clip affiché. Les réglages avancés restent à un clic : H.264 ou HEVC, débit cible ou qualité constante jusqu'au quasi sans perte, chacun expliqué par une infobulle. Les cartes NVIDIA, AMD et, par l'encodeur de Windows, les plus anciennes (GTX 900 et 1000) sont prises en charge.
-- **En mémoire ou sur le disque** : le replay garde ses secondes en mémoire, ou sur un SSD pour un long replay qui laisse la mémoire au jeu. Clipsapp vous le propose quand le replay deviendrait lourd.
-- **Son en pistes séparées** : micro, jeu et Discord, chacun sur sa piste, pour les régler ou les couper après coup. « Tout, sauf exclusions » enregistre le son de toutes vos applications, sauf celles que vous écartez, comme Discord ou le navigateur.
+Set the start with <kbd>I</kbd> and the end with <kbd>O</kbd>. Here the cut runs from 00:12 to 00:24. Under **Audio**, the game stays at 90%, the mic drops to 65% and the Discord track is muted. The original stays in your library.
 
-## Thèmes
+[![The editor with a 12-second selection, three waveforms and the audio mixer.](.github/readme/editor-en.png)](.github/readme/editor-en.png)
 
-<p align="center"><img src=".github/readme-themes.png" alt="Trois thèmes de Clipsapp, et l'éditeur de thèmes" width="100%"></p>
+**Export locally** saves a video, a GIF or just the audio (M4A, MP3 or WAV).
 
-- **Cinq thèmes pour commencer** : Clipsapp, Violet, Bleu nuit, Ambre et Rose.
-- **Ou le vôtre** : le fond, la couleur principale et le texte, un dégradé pour le fond et un pour les boutons. Chaque couleur essayée s'affiche aussitôt dans toute la fenêtre.
-- **Le logo suit** : dans la fenêtre, la barre des tâches, la zone de notification et le menu Démarrer.
-- **À partager** : « Copier le thème » donne un code d'une ligne, à envoyer à un ami, que « Coller un thème » reprend dans son Clipsapp. Le thème Violet, par exemple :
+<details>
+<summary><strong>Record the game, mic and chat separately</strong></summary>
 
-  ```
-  clipsapp-theme-0F0B17-A98BFF-EEEAF7-1C1030-D48BFF-135
-  ```
+Before you record, stop Replay and any active recording. Open **Settings → Audio tracks** and drag each output to a different track. Two sources recorded together cannot be separated later.
 
-Tout se règle dans **Réglages → Général → Thèmes**.
+[![Game, microphone and Discord each routed to a different track.](.github/readme/routes-en.png)](.github/readme/routes-en.png)
 
-## Bibliothèque, éditeur et Discord
+</details>
 
-<p align="center"><img src=".github/readme-editor.png" alt="L'éditeur de clips de Clipsapp" width="100%"></p>
+## Compress a whole selection
 
-- **Bibliothèque** : vos clips rangés par jeu et par jour, avec favoris, recherche et renommage. Les clips ajoutés ou supprimés dans l'Explorateur apparaissent aussitôt.
-- **Éditeur** : découpe, recadrage (16:9, 9:16 pour les formats verticaux, 1:1 ou libre), volume de chaque piste, export. L'original est toujours conservé, et Clipsapp retient les volumes que vous préférez, jeu par jeu.
-- **Lecture en plein écran**, pour regarder un clip ou le montrer sans l'envoyer.
-- **Compresseur** : allégez vos clips sans perte visible, en comparant avant et après d'un glissement sur l'image, un clip, une sélection ou toute la bibliothèque à la fois, en arrière-plan.
-- **Discord** : glissez un clip dans une conversation, ou compressez-le pour Discord : une copie temporaire en H.264, sous votre limite de taille, lisible partout.
-- **Screenshots** : rangés par jeu, à part des clips, regardés en plein écran, recadrés ou annotés (pinceau, flèche, cadre, ellipse) dans une copie.
+Select clips from different games and click **Compress**. With **Balanced** selected, Clipsapp estimates that these four clips will shrink from **7.1 MB to 5 MB**. The table shows how much you could save on each file.
 
-## Installer
+[![The compressor estimates a 2.1 MB saving across four selected clips. Keep originals is selected.](.github/readme/compressor-en.png)](.github/readme/compressor-en.png)
 
-1. **[Téléchargez l'archive](https://github.com/LED-N/Clipsapp/releases/latest/download/Clipsapp-windows-x64.zip)**, ouvrez-la et glissez le dossier `Clipsapp` où vous voulez, par exemple dans `Documents`. Évitez `Program Files`.
-2. Lancez `Clipsapp.exe`, dans ce dossier.
-3. Au premier lancement, Windows peut afficher « Windows a protégé votre ordinateur » : cliquez sur **Informations complémentaires**, puis **Exécuter quand même**. Clipsapp n'est pas signé, c'est la raison de cet avertissement.
+**Keep originals** is the default. To free up space, choose to move the originals to the Recycle Bin after Clipsapp checks each compressed file.
 
-Clipsapp pose ensuite cinq questions (dossier des clips, écran ou fenêtre, qualité, sons, raccourci) et propose de s'ajouter au menu Démarrer ; le replay peut alors tourner.
+## Send a file or share a link
 
-## À savoir
+Open **Share** from the library or the editor. Here’s the same 12-second play, ready to send.
 
-- **Système** : Windows 11, 64 bits, avec une carte graphique NVIDIA (NVENC) ou AMD (AMF). Clipsapp est développé et essayé avec une carte NVIDIA ; il n'a pas encore été essayé avec une carte AMD.
-- **Rien d'autre à installer** : tout ce dont Clipsapp a besoin est dans son dossier.
-- **Discret** : la croix de la fenêtre range Clipsapp, et son replay, dans la zone de notification, près de l'horloge. Pour le fermer vraiment : clic droit sur son icône, puis **Quitter**. Ce comportement se désactive dans **Réglages → Général**.
-- **Mises à jour** : Clipsapp signale une nouvelle version à son lancement et l'installe en deux clics, sans toucher aux clips ni aux réglages, puis présente ce qu'elle apporte. Un clic sur le numéro de version, en bas à gauche, rouvre ces notes, version par version.
-- **Vie privée** : vos clips et vos réglages ne quittent pas votre PC. La seule connexion de Clipsapp est la recherche de mises à jour auprès de GitHub, qui ne contient que son numéro de version. Elle se désactive dans **Réglages → Général**.
-- **Désinstaller** : lancez `Desinstaller Clipsapp.bat`, dans le dossier de Clipsapp. Il ferme Clipsapp, retire son raccourci du menu Démarrer et son lancement avec Windows, puis supprime le dossier. Il propose de garder vos réglages ; vos clips ne sont pas touchés.
+<p align="center">
+  <a href=".github/readme/sharing-en.png"><img src=".github/readme/sharing-en.png" width="55%" alt="GoFile and Catbox in the Share clip panel, with audio included."></a>
+  <a href=".github/readme/discord-en.png"><img src=".github/readme/discord-en.png" width="42%" alt="The 2.9 MB copy is ready to drag into Discord."></a>
+</p>
 
-## Un problème, une idée ?
+- **Discord** — Choose **Copy for Discord**, set a size limit and drag the copy into chat before closing the panel. Clipsapp creates the temporary file on your PC.
+- **GoFile** — Upload one clip and copy a link that opens a video player in the browser.
+- **Catbox** — Get a direct video link. Over 200 MB, choose **Compress and upload** to send a smaller copy.
 
-Écrivez dans l'onglet [Issues](https://github.com/LED-N/Clipsapp/issues), avec la version affichée en bas à gauche de Clipsapp. **Réglages → Général → Copier le diagnostic** met dans le presse-papiers ce qui aide à comprendre le problème, sans le nom de votre compte.
+For GoFile and Catbox, choose whether to include audio before uploading. Anyone with the link can watch or download the video.
 
-## Compiler depuis les sources
+## Set up your replay
 
-Deux scripts suffisent sous Windows. Ils installent leurs outils (Qt 6, MinGW, CMake, FFmpeg) dans le dossier du projet, sans rien changer au système ; [7-Zip](https://www.7-zip.org/) doit être installé.
+In **Settings → Capture and replay**, choose your screen or window, resolution and frame rate. This setup keeps the last **60 seconds at 1440p and 60 fps** in memory. Prefer a longer replay? Choose up to 10 minutes and switch the buffer to disk.
+
+[![Capture settings with a rally game in the source preview, NVENC H.264 and a 60-second replay buffer.](.github/readme/settings-en.png)](.github/readme/settings-en.png)
+
+## Keep your hands on the controller
+
+In **Settings → Shortcuts**, choose a button or combo for each action. In these examples, **L1 + R1** saves a replay on DualSense. Clicking the right stick (**RS**) takes a full-screen screenshot on Xbox.
+
+<p align="center">
+  <a href=".github/readme/controller-en.png"><img src=".github/readme/controller-en.png" width="49%" alt="DualSense with L1 and R1 highlighted for Save replay."></a>
+  <a href=".github/readme/xbox-en.png"><img src=".github/readme/xbox-en.png" width="49%" alt="Xbox controller with the right stick selected for full-screen screenshots."></a>
+</p>
+
+Clipsapp remembers both shortcuts for each controller, including [DualShock 4](.github/readme/dualshock-en.png) and [Steam Controller](.github/readme/steam-en.png). Xbox and XInput profiles follow the player number.
+
+## Make it yours
+
+Open **Settings → Appearance** to switch between Clipsapp, Violet and Night, adjust motion or change notification sounds. Save up to four custom themes and share a theme code with a friend.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/themes-en.png">
+  <img src=".github/readme/themes-en.gif" width="100%" alt="The Appearance page changes from Clipsapp to Violet, Night and back.">
+</picture>
+
+## Installation
+
+1. On **64-bit Windows 10 22H2 or Windows 11**, run `Clipsapp-Setup-x64.exe`. Use a Direct3D 11 GPU with a supported hardware encoder and up-to-date drivers.
+2. Choose English or French, an install folder and your startup and update preferences.
+3. Check **Settings → Capture and replay**. Pick a replay duration from 15 seconds to 10 minutes. Use **Recording** to capture an entire match.
+
+**Using the portable 0.8.5 release?** Update from inside Clipsapp and follow the setup wizard. Keep the existing folder until the migration finishes. Your clips, bookmarks and drafts stay in place.
+
+## Shortcuts
+
+| Default | During a game |
+| --- | --- |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F10</kbd> | Save the current replay |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F9</kbd> | Start or stop recording |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F8</kbd> | Add a bookmark |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F11</kbd> | Capture the selected screen or window |
+| <kbd>Print Screen</kbd> | Draw a capture region |
+
+<details>
+<summary><strong>Annotate a screenshot and paste it into chat</strong></summary>
+
+Each screenshot is saved as a PNG. By default it also goes to the clipboard, ready to paste with <kbd>Ctrl</kbd> + <kbd>V</kbd>. Use **Screenshots** to crop or annotate it. If Windows already uses Print Screen, assign a different key in **Settings → Shortcuts**.
+
+[![An arrow and a box highlight an opponent at the temple gate.](.github/readme/screenshot-en.png)](.github/readme/screenshot-en.png)
+
+</details>
+
+<details>
+<summary><strong>Build and test on Windows</strong></summary>
+
+Install [7-Zip](https://www.7-zip.org/) and run these commands in PowerShell from the repository root.
 
 ```powershell
 .\scripts\bootstrap-windows.ps1
-.\scripts\build-windows.ps1 -Test -Package
+.\scripts\bootstrap-setup.ps1
+.\scripts\build-windows.ps1 `
+    -Test -CheckPackage -Setup
+.\scripts\test-setup.ps1
 ```
 
-L'application prête à l'emploi se trouve ensuite dans `dist\Clipsapp`. Les images de ce README sont faites à partir de la vraie interface par `clipsapp_readme_images`. Les composants tiers et leurs licences sont listés dans [THIRD_PARTY.md](THIRD_PARTY.md).
+</details>
+
+<p align="center"><a href="https://github.com/LED-N/Clipsapp/issues">Report a bug</a> · <a href="THIRD_PARTY.md">Third-party licenses</a></p>

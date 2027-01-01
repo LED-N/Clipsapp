@@ -1,6 +1,7 @@
 #pragma once
 #include "core/config.h"
 #include <memory>
+#include <atomic>
 #include <vector>
 
 namespace clipsapp {
@@ -10,7 +11,16 @@ public:
     explicit WindowsAudio(const AudioSource& source);
     ~WindowsAudio();
     WindowsAudio(const WindowsAudio&) = delete;
-    void start(qint64 epoch100ns);
+    // A listener in Settings shares these peak counters with the recording
+    // stream. Without a recording, meterOnly opens the same source but never
+    // queues samples or waits for startup on the GUI thread.
+    struct Levels {
+        std::atomic_bool watching{false};
+        std::atomic<float> left{0},right{0};
+        void sample(const std::vector<float>& stereo);
+    };
+    static std::shared_ptr<Levels> levels(const QString& sourceId);
+    void start(qint64 epoch100ns,bool meterOnly=false);
     void mix(qint64 firstSample, int count, float* left, float* right);
     // What ends the capture: the source cannot be followed at all.
     QString error() const;

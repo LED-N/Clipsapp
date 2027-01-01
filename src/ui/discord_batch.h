@@ -11,6 +11,8 @@ struct DiscordPrepared { ClipInfo info; QString error; };
 // The usual levels of a clip come from its game: "clipMix" answers for each one, "mix" without it.
 struct ShareOptions {
     QString directory; qint64 maxBytes = 20000000; QString codec = "h264"; bool autoResize = true; TrackMix mix; std::function<TrackMix(const QString&)> clipMix;
+    // Studio can prepare the edited copy directly in a temporary directory.
+    bool keepHighQuality = true;
     TrackMix mixOf(const QString& path) const { return clipMix ? clipMix(path) : mix; }
 };
 struct ShareJob {
@@ -19,6 +21,8 @@ struct ShareJob {
     QString stage, detail, output, error; qint64 bytes = 0; bool copied = false;
     // Set when the job carries the editor's work rather than a whole clip.
     std::optional<ClipInfo> info; std::optional<ClipEdit> edit;
+    qint64 durationMs = 0;
+    QString codec;
 };
 // Prepares Discord copies one clip at a time. It belongs to the window, not to the
 // dialog that started it, so closing the dialog leaves the batch running.

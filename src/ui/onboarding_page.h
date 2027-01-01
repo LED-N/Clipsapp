@@ -19,6 +19,8 @@ class OnboardingPage final : public QWidget {
 public:
     explicit OnboardingPage(AppConfig& config, QWidget* parent = nullptr);
     void setCatalog(const SourceCatalog& catalog);
+    // Nothing chosen yet: the main screen is proposed, as a click on its tile would choose it.
+    void proposeMainScreen();
     void refresh();
     int step() const { return m_step; }
     // Whether this copy keeps its own shortcut in the Start menu, and whether the user wants it.

@@ -1,7 +1,10 @@
 #include "windows_audio.h"
+#include "core/i18n.h"
 #include "capture/audio_stream.h"
 #include "core/audio_routing.h"
+#include "platform/windows_com.h"
 #include "platform/windows_monitors.h"
+#include "platform/windows_process.h"
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -18,32 +21,25 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <chrono>
 #include <functional>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <thread>
 
 namespace clipsapp {
 namespace {
-void check(HRESULT result, const char* operation) {
-    if (FAILED(result)) throw std::runtime_error(QString("%1 (Windows 0x%2)").arg(operation).arg(quint32(result), 8, 16, QLatin1Char('0')).toStdString());
-}
-template<class T> struct Com {
-    T* p = nullptr;
-    ~Com() { if (p) p->Release(); }
-    T** out() { return &p; }
-    T* operator->() const { return p; }
-};
 struct Apartment {
     Apartment() { check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "Initialisation audio COM"); }
     ~Apartment() { CoUninitialize(); }
 };
-QString processPath(DWORD pid) {
+// When the process was started, in 100 ns since 1601; 0 for a process that cannot be looked at.
+qint64 processCreated(DWORD pid) {
     const HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!handle) return {};
-    wchar_t path[32768]; DWORD size = 32768;
-    const bool ok = QueryFullProcessImageNameW(handle, 0, path, &size); CloseHandle(handle);
-    return ok ? QString::fromWCharArray(path, int(size)) : QString();
+    if (!handle) return 0;
+    FILETIME created, exited, kernel, user; const bool ok = GetProcessTimes(handle, &created, &exited, &kernel, &user); CloseHandle(handle);
+    return ok ? qint64(quint64(created.dwHighDateTime) << 32 | created.dwLowDateTime) : 0;
 }
 class Activation final : public IActivateAudioInterfaceCompletionHandler {
 public:
@@ -107,14 +103,14 @@ AudioInputFormat inputFormat(const WAVEFORMATEX& wave) {
     else if (tag == WAVE_FORMAT_PCM && wave.wBitsPerSample == 16) result.samples = AudioSampleFormat::Signed16;
     else if (tag == WAVE_FORMAT_PCM && wave.wBitsPerSample == 24) result.samples = AudioSampleFormat::Signed24;
     else if (tag == WAVE_FORMAT_PCM && wave.wBitsPerSample == 32) result.samples = AudioSampleFormat::Signed32;
-    else throw std::runtime_error("Format natif du périphérique audio non pris en charge.");
-    if (wave.nBlockAlign != wave.nChannels * (wave.wBitsPerSample / 8)) throw std::runtime_error("Alignement audio non pris en charge.");
+    else throw std::runtime_error(trText("Format natif du périphérique audio non pris en charge.").toStdString());
+    if (wave.nBlockAlign != wave.nChannels * (wave.wBitsPerSample / 8)) throw std::runtime_error(trText("Alignement audio non pris en charge.").toStdString());
     return result;
 }
 class SessionNotification final : public IAudioSessionNotification {
 public:
     SessionNotification() : event(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
-        if (!event) throw std::runtime_error("Impossible de suivre les nouvelles applications audio.");
+        if (!event) throw std::runtime_error(trText("Impossible de suivre les nouvelles applications audio.").toStdString());
     }
     ~SessionNotification() { for (auto* session : sessions) session->Release(); CloseHandle(event); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
@@ -132,7 +128,7 @@ public:
     }
     QList<DWORD> processes() {
         QMutexLocker lock(&mutex);
-        if (overflow) throw std::runtime_error("Trop de sessions audio pour le mode automatique.");
+        if (overflow) throw std::runtime_error(trText("Trop de sessions audio pour le mode automatique.").toStdString());
         QSet<DWORD> pids;
         for (auto it = sessions.begin(); it != sessions.end();) {
             AudioSessionState state;
@@ -154,7 +150,7 @@ class DeviceWatch final : public IMMNotificationClient {
 public:
     explicit DeviceWatch(IMMDeviceEnumerator* enumerator) : m_enumerator(enumerator) {
         event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!event) throw std::runtime_error("Impossible de suivre les périphériques audio.");
+        if (!event) throw std::runtime_error(trText("Impossible de suivre les périphériques audio.").toStdString());
         const HRESULT result = m_enumerator->RegisterEndpointNotificationCallback(this);
         if (FAILED(result)) { CloseHandle(event); check(result, "Suivi des périphériques audio"); }
     }
@@ -208,16 +204,16 @@ public:
                 int size = 0; check(sessions->GetCount(&size), "Nombre de sessions audio");
                 for (int item = 0; item < size; ++item) { Com<IAudioSessionControl> session; if (SUCCEEDED(sessions->GetSession(item, session.out()))) notification->OnSessionCreated(session.p); }
                 endpoints.emplace(key, std::move(endpoint));
-            } catch (const std::exception& error) { qWarning("Audio : une sortie n'a pas pu être suivie (%s).", error.what()); }
+            } catch (const std::exception& error) { qWarning(qUtf8Printable(trText("Audio : une sortie n'a pas pu être suivie (%s).")), error.what()); }
         }
         for (auto it = endpoints.begin(); it != endpoints.end();) if (!current.contains(it->first)) it = endpoints.erase(it); else ++it;
     }
-    QList<quint32> roots(const QStringList& exclusions) {
+    AudioCapturePlan plan(const QStringList& exclusions) {
         const auto sessions = notification->processes(); QSet<QString> names;
         for (auto path : exclusions) names.insert(QFileInfo(path.replace('\\', '/')).fileName().toCaseFolded());
         QList<AudioProcess> processes;
         const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snapshot == INVALID_HANDLE_VALUE) throw std::runtime_error("Liste des processus audio indisponible.");
+        if (snapshot == INVALID_HANDLE_VALUE) throw std::runtime_error(trText("Liste des processus audio indisponible.").toStdString());
         PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
         if (Process32FirstW(snapshot, &entry)) do {
             QString path;
@@ -230,8 +226,19 @@ public:
             processes.append({entry.th32ProcessID, entry.th32ParentProcessID, path});
         } while (Process32NextW(snapshot, &entry));
         CloseHandle(snapshot);
+        // The creation times of the parents that matter, from each process with sound or excluded up to
+        // the first one gone: they tell a parent from a later process given the same number.
+        QHash<quint32, int> index; for (int at = 0; at < processes.size(); ++at) index.insert(processes[at].pid, at);
+        QSet<quint32> dated;
+        const auto date = [&](quint32 pid) {
+            for (int depth = 0; depth < 64 && index.contains(pid) && !dated.contains(pid); ++depth) {
+                dated.insert(pid); auto& process = processes[index.value(pid)]; process.created = processCreated(pid); pid = process.parent;
+            }
+        };
+        for (const auto& process : std::as_const(processes)) if (sessions.contains(process.pid) || !process.executable.isEmpty()) date(process.pid);
+        date(GetCurrentProcessId());
         QList<quint32> ids; for (auto pid : sessions) ids.append(pid);
-        return includedAudioRoots(processes, ids, exclusions, GetCurrentProcessId());
+        return planAudioCapture(processes, ids, exclusions, GetCurrentProcessId());
     }
 private:
     Com<IMMDeviceEnumerator> enumerator; Com<SessionNotification> notification;
@@ -240,7 +247,7 @@ private:
 };
 struct Event {
     HANDLE handle;
-    explicit Event(bool manual) : handle(CreateEventW(nullptr, manual, FALSE, nullptr)) { if (!handle) throw std::runtime_error("Événement audio impossible à créer."); }
+    explicit Event(bool manual) : handle(CreateEventW(nullptr, manual, FALSE, nullptr)) { if (!handle) throw std::runtime_error(trText("Événement audio impossible à créer.").toStdString()); }
     ~Event() { CloseHandle(handle); }
 };
 }
@@ -278,6 +285,7 @@ QString windowsVideoOptions(const QString& targetId) {
         // The screen itself, wherever Windows put it: its device may have changed since it was chosen.
         if (const auto monitor = findMonitor(targetId)) return QString("hmonitor=%1").arg(quintptr(monitor->handle));
     } else if (targetId.startsWith("window:")) {
+        if (const auto cached=knownVideoWindow(targetId)) return QString("hwnd=%1").arg(cached);
         const int separator = targetId.indexOf('|', 7);
         struct Search { QString path, title; HWND handle = nullptr; } search{targetId.mid(7, separator - 7), targetId.mid(separator + 1), nullptr};
         if (separator >= 0) EnumWindows([](HWND window, LPARAM data) -> BOOL {
@@ -288,12 +296,42 @@ QString windowsVideoOptions(const QString& targetId) {
             if (QString::fromWCharArray(title.data()) == query.title && processPath(pid).compare(QDir::toNativeSeparators(query.path), Qt::CaseInsensitive) == 0) { query.handle = window; return FALSE; }
             return TRUE;
         }, reinterpret_cast<LPARAM>(&search));
-        if (search.handle) return QString("hwnd=%1").arg(quintptr(search.handle));
+        if (search.handle) {
+            DWORD pid=0;
+            GetWindowThreadProcessId(search.handle,&pid);
+            rememberVideoWindow(targetId,quintptr(search.handle),pid);
+            return QString("hwnd=%1").arg(quintptr(search.handle));
+        }
     }
-    throw std::runtime_error("L'écran ou la fenêtre choisi n'est plus disponible. Actualisez les sources.");
+    throw std::runtime_error(trText("L'écran ou la fenêtre choisi n'est plus disponible. Actualisez les sources.").toStdString());
+}
+void WindowsAudio::Levels::sample(const std::vector<float>& stereo) {
+    if (!watching.load(std::memory_order_relaxed)) return;
+    float l=0,r=0;
+    for (size_t i=0;i+1<stereo.size();i+=2) {
+        l=std::max(l,std::abs(stereo[i]));
+        r=std::max(r,std::abs(stereo[i+1]));
+    }
+    const auto peak=[](std::atomic<float>& value,float next) {
+        auto previous=value.load(std::memory_order_relaxed);
+        while (previous<next && !value.compare_exchange_weak(previous,next,std::memory_order_relaxed)) {}
+    };
+    peak(left,l); peak(right,r);
+}
+std::shared_ptr<WindowsAudio::Levels> WindowsAudio::levels(const QString& sourceId) {
+    static QMutex mutex;
+    static QHash<QString,std::weak_ptr<Levels>> meters;
+    QMutexLocker lock(&mutex);
+    if (auto existing=meters.value(sourceId).lock()) return existing;
+    meters.removeIf([](auto it){return it.value().expired();});
+    auto level=std::make_shared<Levels>();
+    meters.insert(sourceId,level);
+    return level;
 }
 struct WindowsAudio::Impl {
     AudioSource source;
+    std::shared_ptr<Levels> levels;
+    bool meterOnly=false;
     std::atomic<bool> stop{false};
     // Set with stop: wakes the threads that wait for a device or an application.
     Event stopped{true};
@@ -301,11 +339,27 @@ struct WindowsAudio::Impl {
     QMutex mutex;
     std::deque<AudioChunk> queue;
     QString failure, unavailable;
+    // Guarded by the mutex: how far the sound was already encoded, and how much came after its turn.
+    qint64 mixedUntil = std::numeric_limits<qint64>::min(), lateSamples = 0; std::chrono::steady_clock::time_point lateSaid;
     std::atomic<int> initialized{0};
     QByteArray label() const { return source.name.toUtf8(); }
+    // One process of an application source. Its sound goes to the mix only while `mixed`; how loud
+    // its last seconds were is kept all the same, to tell whether the tree meant to hold it does.
+    struct Tap {
+        std::atomic<bool> mixed{true}, started{false};
+        QMutex mutex; AudioBlocks blocks;
+        void hear(const AudioChunk& chunk) {
+            float peak = 0; for (const float sample : chunk.samples) peak = std::max(peak, std::fabs(sample));
+            const qint64 block = chunk.start / audioBlockSamples;
+            QMutexLocker lock(&mutex); auto& loudest = blocks[block]; loudest = std::max(loudest, peak);
+            // About six seconds are enough to decide.
+            if (blocks.size() > 80) { for (auto it = blocks.begin(); it != blocks.end();) { if (it.key() < block - 64) it = blocks.erase(it); else ++it; } }
+        }
+        AudioBlocks heard() { QMutexLocker lock(&mutex); return blocks; }
+    };
     // Reads one stream until keepGoing says otherwise. Its errors are thrown: the caller decides
     // whether they end the capture or only silence the source until it can be opened again.
-    void pump(IAudioClient* client, bool application, qint64 epoch, const std::function<bool()>& keepGoing, const std::function<void()>& started) {
+    void pump(IAudioClient* client, bool application, qint64 epoch, const std::function<bool()>& keepGoing, const std::function<void()>& started, Tap* tap = nullptr, HANDLE cancel = nullptr) {
         // Endpoints use their shared-engine format: a USB microphone can be
         // mono/44.1 kHz/PCM rather than the previous forced stereo float.
         // Process loopback requires an explicit format (no endpoint mix).
@@ -315,15 +369,32 @@ struct WindowsAudio::Impl {
         if (!application) check(client->GetMixFormat(&native.p), "Format natif du périphérique audio");
         const WAVEFORMATEX* format = native.p ? native.p : &processFormat;
         AudioStream stream(inputFormat(*format));
-        DWORD flags = source.kind == SourceKind::Microphone ? 0 : AUDCLNT_STREAMFLAGS_LOOPBACK;
+        // Windows says when a packet is there: the thread sleeps until then, and a source that plays
+        // nothing wakes nobody (an application that is silent, an output nothing plays on).
+        DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | (source.kind == SourceKind::Microphone ? 0 : AUDCLNT_STREAMFLAGS_LOOPBACK);
         if (application) flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2000000, 0, format, nullptr), "Initialisation du flux audio");
+        Event arrived(false); check(client->SetEventHandle(arrived.handle), "Signal des paquets audio");
         Com<IAudioCaptureClient> capture; check(client->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(capture.out())), "Capture audio");
+        // The packets are taken as they come, even while a game keeps every core busy: late, they
+        // would miss the moment they are encoded at and leave a hole in the sound.
+        const int priority = GetThreadPriority(GetCurrentThread()); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        const struct Restore { int priority; ~Restore() { SetThreadPriority(GetCurrentThread(), priority); } } restore{priority};
         check(client->Start(), "Démarrage audio"); started();
+        // Should the signal never come on some system, the packets found without it say so: the stream
+        // is then looked at every 15 ms, as it always was before.
+        bool signalled = true; int unannounced = 0;
         UINT64 nextPosition = 0; bool hasPosition = false;
         std::vector<uint8_t> copied;
+        // Woken as well by the end of the capture, and by the end of this stream alone (cancel).
+        const HANDLE waits[]{stopped.handle, arrived.handle, cancel};
         while (keepGoing()) {
+            const DWORD woken = WaitForMultipleObjects(cancel ? 3 : 2, waits, FALSE, signalled ? 200 : 15);
+            if (woken == WAIT_OBJECT_0 || woken == WAIT_OBJECT_0 + 2) continue;
             UINT32 available = 0; check(capture->GetNextPacketSize(&available), "Lecture audio");
+            if (signalled && woken == WAIT_TIMEOUT && available && WaitForSingleObject(arrived.handle, 0) != WAIT_OBJECT_0 && ++unannounced >= 3) {
+                signalled = false; qInfo(qUtf8Printable(trText("Audio : « %s » : Windows n'annonce pas les paquets de ce flux, il est relu toutes les 15 ms.")), label().constData());
+            }
             while (available && keepGoing()) {
                 BYTE* data; UINT32 frames; DWORD packetFlags; UINT64 position, qpc;
                 check(capture->GetBuffer(&data, &frames, &packetFlags, &position, &qpc), "Lecture du paquet audio");
@@ -341,12 +412,20 @@ struct WindowsAudio::Impl {
                 check(capture->ReleaseBuffer(frames), "Libération du paquet audio");
                 auto chunk = stream.convert(silent ? nullptr : copied.data(), int(frames),
                     qint64(std::llround((timestamp - epoch) * (48000.0L / 10000000))), validTimestamp, discontinuity);
-                if (!chunk.samples.empty()) { QMutexLocker lock(&mutex); queue.push_back(std::move(chunk));
+                if (tap && !chunk.samples.empty()) { tap->hear(chunk); if (!tap->mixed) chunk.samples.clear(); }
+                if (!chunk.samples.empty()) levels->sample(chunk.samples);
+                if (!meterOnly && !chunk.samples.empty()) { QMutexLocker lock(&mutex);
+                  // Sound that comes after the instant it belongs to was encoded is lost: it is said, at most every
+                  // ten seconds, since a track that crackles or stays silent is otherwise hard to explain.
+                  if (chunk.start < mixedUntil) lateSamples += std::min(chunk.start + qint64(chunk.samples.size() / 2), mixedUntil) - chunk.start;
+                  queue.push_back(std::move(chunk));
                   const qint64 now = (windowsClock100ns() - epoch) * 48000 / 10000000;
-                  while (!queue.empty() && (queue.front().start < now - 96000 || queue.size() > 400)) queue.pop_front(); }
+                  while (!queue.empty() && (queue.front().start < now - 96000 || queue.size() > 400)) queue.pop_front();
+                  if (const auto time = std::chrono::steady_clock::now(); lateSamples >= 480 && time - lateSaid > std::chrono::seconds(10)) {
+                      qWarning(qUtf8Printable(trText("Audio : « %s » : %lld ms de son sont arrivés trop tard pour être enregistrés.")), label().constData(), static_cast<long long>(lateSamples / 48)); lateSamples = 0; lateSaid = time;
+                  } }
                 check(capture->GetNextPacketSize(&available), "Lecture audio");
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         client->Stop();
     }
@@ -378,14 +457,14 @@ struct WindowsAudio::Impl {
                         if (!followsDefault || WaitForSingleObject(devices.event, 0) != WAIT_OBJECT_0) return true;
                         switched = defaultDevice() != id; return !switched;
                     }, [&] {
-                        { QMutexLocker lock(&mutex); if (!unavailable.isEmpty()) { unavailable.clear(); qInfo("Audio : « %s » est de nouveau disponible.", label().constData()); } }
+                        { QMutexLocker lock(&mutex); if (!unavailable.isEmpty()) { unavailable.clear(); qInfo(qUtf8Printable(trText("Audio : « %s » est de nouveau disponible.")), label().constData()); } }
                         problem.clear(); count();
                     });
-                    if (switched) qInfo("Audio : « %s » suit le nouveau périphérique par défaut.", label().constData());
+                    if (switched) qInfo(qUtf8Printable(trText("Audio : « %s » suit le nouveau périphérique par défaut.")), label().constData());
                 } catch (const std::exception& error) {
                     if (stop) break;
                     const auto detail = QString::fromUtf8(error.what());
-                    if (detail != problem) qWarning("Audio : « %s » indisponible, sa piste reste silencieuse jusqu'à son retour (%s).", label().constData(), error.what());
+                    if (detail != problem) qWarning(qUtf8Printable(trText("Audio : « %s » indisponible, sa piste reste silencieuse jusqu'à son retour (%s).")), label().constData(), error.what());
                     problem = detail; { QMutexLocker lock(&mutex); unavailable = detail; }
                 }
                 count();
@@ -399,62 +478,103 @@ struct WindowsAudio::Impl {
     }
     // One process of an application source. When it ends, or its sound cannot be followed, the
     // worker ends too; the monitor decides whether to try that process again.
-    void runApplication(DWORD pid, qint64 epoch, const std::atomic_bool& localStop, HANDLE process) {
+    void runApplication(DWORD pid, qint64 epoch, const std::atomic_bool& localStop, HANDLE process, Tap& tap, HANDLE cancel) {
         try {
             Apartment apartment;
             Com<IAudioClient> client; client.p = openApplication(pid);
-            pump(client.p, true, epoch, [&] { return !stop && !localStop; }, [] {});
+            pump(client.p, true, epoch, [&] { return !stop && !localStop; }, [&] { tap.started = true; }, &tap, cancel);
         } catch (const std::exception& error) {
             if (!stop && !localStop && WaitForSingleObject(process, 0) != WAIT_OBJECT_0)
-                qWarning("Audio : le son du processus %lu n'a pas pu être suivi pour « %s » (%s). Nouvel essai dans 5 secondes.", pid, label().constData(), error.what());
+                qWarning(qUtf8Printable(trText("Audio : le son du processus %lu n'a pas pu être suivi pour « %s » (%s). Nouvel essai dans 5 secondes.")), pid, label().constData(), error.what());
         }
     }
     void monitor(qint64 epoch) {
         struct Worker {
-            DWORD pid = 0; HANDLE process = nullptr; std::atomic_bool stop{false}, done{false}; std::thread thread;
-            ~Worker() { stop = true; if (thread.joinable()) thread.join(); if (process) CloseHandle(process); }
+            DWORD pid = 0; HANDLE process = nullptr; std::atomic_bool stop{false}, done{false}; Tap tap; std::thread thread;
+            // Set with stop: its thread sleeps until a packet comes, and a silent process sends none.
+            Event cancelled{true};
+            ~Worker() { stop = true; SetEvent(cancelled.handle); if (thread.joinable()) thread.join(); if (process) CloseHandle(process); }
         };
+        const auto fileName = [](quint32 pid) { const auto path = processPath(pid); return path.isEmpty() ? trText("processus %1").arg(pid) : QFileInfo(path).fileName(); };
         bool ready = false;
         try {
             Apartment apartment; AutomaticSessions sessions;
             // Set by a worker that ends: the monitor looks at once whether to try its process again.
             Event ended(false);
             std::vector<std::unique_ptr<Worker>> workers;
+            const auto workerOf = [&](quint32 pid) -> Worker* { for (const auto& worker : workers) if (worker->pid == pid) return worker.get(); return nullptr; };
             // A process whose sound could not be followed waits a little before the next try.
             QHash<DWORD, std::chrono::steady_clock::time_point> retry;
+            AudioCapturePlan plan; QList<quint32> wanted, nested;
+            // Processes heard where the tree meant to hold them was silent: Windows does not see them in it.
+            QSet<quint32> apart; QString followed;
+            auto looked = std::chrono::steady_clock::now(); bool look = true;
             while (!stop) {
                 const auto now = std::chrono::steady_clock::now();
-                QList<quint32> roots;
-                if (source.kind == SourceKind::Application) { for (auto pid : applicationProcesses(source.targetId)) roots.append(pid); }
-                else roots = sessions.roots(source.excludedApplications);
-                if (roots.size() > 32) throw std::runtime_error("Plus de 32 applications audio actives : ajoutez des exclusions.");
-                for (auto it = workers.begin(); it != workers.end();) {
-                    const auto& worker = **it;
-                    if (worker.done && WaitForSingleObject(worker.process, 0) != WAIT_OBJECT_0 && roots.contains(worker.pid)) retry.insert(worker.pid, now + std::chrono::seconds(5));
-                    if (worker.done || !roots.contains(worker.pid) || WaitForSingleObject(worker.process, 0) == WAIT_OBJECT_0) it = workers.erase(it); else ++it;
+                if (look) {
+                    looked = now;
+                    if (source.kind == SourceKind::Application) { plan = {}; for (auto pid : applicationProcesses(source.targetId)) plan.roots.append(pid); }
+                    else plan = sessions.plan(source.excludedApplications);
+                    if (plan.roots.size() > 32) throw std::runtime_error(trText("Plus de 32 applications audio actives : ajoutez des exclusions.").toStdString());
+                    // The processes inside a tree are listened to as well, as long as Windows can wait on them all.
+                    nested = plan.covered.keys(); std::sort(nested.begin(), nested.end(), [&](quint32 a, quint32 b) { return plan.covered.value(a).size() < plan.covered.value(b).size(); });
+                    nested = nested.mid(0, std::max(0, 56 - int(plan.roots.size())));
+                    wanted = plan.roots + nested;
+                    for (auto it = workers.begin(); it != workers.end();) {
+                        const auto& worker = **it;
+                        if (worker.done && WaitForSingleObject(worker.process, 0) != WAIT_OBJECT_0 && wanted.contains(worker.pid)) retry.insert(worker.pid, now + std::chrono::seconds(5));
+                        if (worker.done || !wanted.contains(worker.pid) || WaitForSingleObject(worker.process, 0) == WAIT_OBJECT_0) it = workers.erase(it); else ++it;
+                    }
+                    for (auto it = retry.begin(); it != retry.end();) if (!wanted.contains(it.key())) it = retry.erase(it); else ++it;
+                    for (auto it = apart.begin(); it != apart.end();) if (!plan.covered.contains(*it)) it = apart.erase(it); else ++it;
+                    for (auto pid : wanted) {
+                        if (stop) break;
+                        if (workerOf(pid)) continue;
+                        if (retry.contains(pid) && now < retry.value(pid)) continue;
+                        auto worker = std::make_unique<Worker>(); worker->pid = pid; worker->tap.mixed = plan.roots.contains(pid);
+                        worker->process = OpenProcess(SYNCHRONIZE, FALSE, pid); if (!worker->process) continue;
+                        auto* state = worker.get(); const HANDLE wake = ended.handle;
+                        worker->thread = std::thread([this, state, epoch, wake] { runApplication(state->pid, epoch, state->stop, state->process, state->tap, state->cancelled.handle); state->done = true; SetEvent(wake); });
+                        workers.push_back(std::move(worker));
+                    }
+                    // What the mix follows, in the log, when it changes: the first thing to read when a track stays silent.
+                    if (source.kind == SourceKind::ApplicationMix) {
+                        QStringList names; for (auto pid : plan.roots) names.append(fileName(pid));
+                        for (auto pid : nested) names.append(trText("%1 (dans %2)").arg(fileName(pid), fileName(plan.covered.value(pid).constLast())));
+                        names.sort(Qt::CaseInsensitive); const auto list = names.isEmpty() ? trText("aucune application pour l'instant") : names.join(QStringLiteral(", "));
+                        if (list != followed) { followed = list; qInfo(qUtf8Printable(trText("Audio : « %s » suit %s.")), label().constData(), qUtf8Printable(list)); }
+                    }
                 }
-                for (auto it = retry.begin(); it != retry.end();) if (!roots.contains(it.key())) it = retry.erase(it); else ++it;
-                for (auto pid : roots) {
-                    if (stop) break;
-                    if (std::any_of(workers.begin(), workers.end(), [pid](const auto& worker) { return worker->pid == pid; })) continue;
-                    if (retry.contains(pid) && now < retry.value(pid)) continue;
-                    auto worker = std::make_unique<Worker>(); worker->pid = pid;
-                    worker->process = OpenProcess(SYNCHRONIZE, FALSE, pid); if (!worker->process) continue;
-                    auto* state = worker.get(); const HANDLE wake = ended.handle;
-                    worker->thread = std::thread([this, state, epoch, wake] { runApplication(state->pid, epoch, state->stop, state->process); state->done = true; SetEvent(wake); });
-                    workers.push_back(std::move(worker));
+                // A process inside a tree goes to the mix when no tree that holds it is captured, or when
+                // it was heard where that tree was silent. Its holders are decided first.
+                for (auto pid : plan.roots) if (auto* worker = workerOf(pid)) worker->tap.mixed = true;
+                bool undecided = false;
+                for (auto pid : nested) {
+                    auto* worker = workerOf(pid); if (!worker) continue;
+                    Worker* carrier = nullptr;
+                    for (auto holder : plan.covered.value(pid)) if (auto* found = workerOf(holder); found && !found->done && found->tap.started && found->tap.mixed) { carrier = found; break; }
+                    if (carrier && !apart.contains(pid) && worker->tap.started && soundMissingFrom(worker->tap.heard(), carrier->tap.heard())) {
+                        apart.insert(pid);
+                        qInfo(qUtf8Printable(trText("Audio : « %s » : le son de %s n'arrive pas par %s, il est capturé à part.")), label().constData(), qUtf8Printable(fileName(pid)), qUtf8Printable(fileName(carrier->pid)));
+                    }
+                    worker->tap.mixed = apart.contains(pid) || !carrier;
+                    if (carrier && !apart.contains(pid)) undecided = true;
                 }
                 if (!ready) { ready = true; ++initialized; }
                 // Nothing is looked at again until something happens: an application starts playing
                 // sound, a followed process ends, a worker stops, an output comes or goes, or a process
                 // that failed may be tried again. Every 30 s all the same, should Windows have said nothing.
+                // A process inside a tree is compared with it twice a second, until it is found apart.
                 std::vector<HANDLE> waits{stopped.handle, sessions.deviceEvent(), sessions.sessionEvent(), ended.handle};
                 for (const auto& worker : workers) waits.push_back(worker->process);
-                auto timeout = std::chrono::milliseconds(30000);
+                auto timeout = std::chrono::milliseconds(30000) - std::chrono::duration_cast<std::chrono::milliseconds>(now - looked);
                 for (auto it = retry.cbegin(); it != retry.cend(); ++it)
-                    timeout = std::min(timeout, std::max(std::chrono::milliseconds(0), std::chrono::duration_cast<std::chrono::milliseconds>(it.value() - now) + std::chrono::milliseconds(10)));
-                const DWORD woken = WaitForMultipleObjects(DWORD(waits.size()), waits.data(), FALSE, DWORD(timeout.count()));
+                    timeout = std::min(timeout, std::chrono::duration_cast<std::chrono::milliseconds>(it.value() - now) + std::chrono::milliseconds(10));
+                const bool due = timeout <= std::chrono::milliseconds(500) || !undecided;
+                if (undecided) timeout = std::min(timeout, std::chrono::milliseconds(500));
+                const DWORD woken = WaitForMultipleObjects(DWORD(waits.size()), waits.data(), FALSE, DWORD(std::max<qint64>(0, timeout.count())));
                 if (woken == WAIT_OBJECT_0 + 1) sessions.refreshDevices();
+                look = woken != WAIT_TIMEOUT || due;
             }
         } catch (const std::exception& error) { if (!stop) { QMutexLocker lock(&mutex); failure = source.name + ": " + QString::fromUtf8(error.what()); } }
         if (!ready) ++initialized;
@@ -466,19 +586,22 @@ struct WindowsAudio::Impl {
 };
 WindowsAudio::WindowsAudio(const AudioSource& source) : m_impl(std::make_unique<Impl>()) { m_impl->source = source; }
 WindowsAudio::~WindowsAudio() { m_impl->stop = true; SetEvent(m_impl->stopped.handle); for (auto& thread : m_impl->threads) if (thread.joinable()) thread.join(); }
-void WindowsAudio::start(qint64 epoch) {
+void WindowsAudio::start(qint64 epoch,bool meterOnly) {
+    m_impl->meterOnly=meterOnly;
+    m_impl->levels=levels(m_impl->source.id);
     if (m_impl->source.kind == SourceKind::ApplicationMix || m_impl->source.kind == SourceKind::Application) m_impl->threads.emplace_back([this, epoch] { m_impl->monitor(epoch); });
     else m_impl->threads.emplace_back([this, epoch] { m_impl->runDevice(epoch); });
+    if (meterOnly) return;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(7);
     while (m_impl->initialized < int(m_impl->threads.size()) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    if (m_impl->initialized < int(m_impl->threads.size())) throw std::runtime_error("Délai d'initialisation audio dépassé.");
+    if (m_impl->initialized < int(m_impl->threads.size())) throw std::runtime_error(trText("Délai d'initialisation audio dépassé.").toStdString());
     const QString failure = error(); if (!failure.isEmpty()) throw std::runtime_error(failure.toStdString());
 }
 QString WindowsAudio::error() const { QMutexLocker lock(&m_impl->mutex); return m_impl->failure; }
 QString WindowsAudio::unavailable() const { QMutexLocker lock(&m_impl->mutex); return m_impl->unavailable; }
 const AudioSource& WindowsAudio::source() const { return m_impl->source; }
 void WindowsAudio::mix(qint64 first, int count, float* left, float* right) {
-    QMutexLocker lock(&m_impl->mutex);
+    QMutexLocker lock(&m_impl->mutex); m_impl->mixedUntil = first + count;
     for (auto it = m_impl->queue.begin(); it != m_impl->queue.end();) {
         const qint64 end = it->start + qint64(it->samples.size() / 2);
         const qint64 beginOverlap = std::max(first, it->start), endOverlap = std::min(first + count, end);

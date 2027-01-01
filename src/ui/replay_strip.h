@@ -4,6 +4,7 @@ class QLabel;
 namespace clipsapp {
 class Bar;
 class Button;
+class Toggle;
 struct ReplayView {
     enum State { Idle, Starting, Running, Stopping, Error };
     State state = Idle;
@@ -13,7 +14,7 @@ struct ReplayView {
     // The buffer is kept in files rather than in memory.
     bool onDisk = false;
     bool saving = false, canStart = true, canSave = false, canFixWarning = false;
-    QString blockedReason;
+    QString blockedReason, cadenceHint;
     // "state" is that of the capture, which serves the replay ("replay"), a recording, or both.
     bool replay = true;
     // A recording under way (or asked while the capture starts), its length and weight, and its key.
@@ -26,8 +27,10 @@ class ReplayStrip final : public QFrame {
 public:
     explicit ReplayStrip(QWidget* parent = nullptr);
     void apply(const ReplayView& view);
-    // As narrow as the window may be: narrower than the full strip, which then turns compact.
-    QSize minimumSizeHint() const override { return {900, 60}; }
+    void attachSearch(QWidget* clips, QWidget* shots);
+    void showSearch(bool shots);
+    void saved();
+    QSize minimumSizeHint() const override { return {780, 70}; }
 signals:
     void startRequested();
     void stopRequested();
@@ -39,8 +42,11 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
 private:
     void refresh();
-    void fill();
-    ReplayView m_view; bool m_compact = false;
-    QWidget* m_status; QWidget* m_texts; QWidget* m_recordStatus; QWidget* m_recordTexts; QLabel* m_recordBytes; Bar* m_gauge; QLabel* m_seconds; QLabel* m_bytes; Button* m_fix; Button* m_record; Button* m_primary; Button* m_secondary;
+    ReplayView m_view;
+    QWidget *m_status,*m_recordStatus;
+    class CaptureControl *m_replaySwitch,*m_recordSwitch;
+    Button *m_primary,*m_retry,*m_openSettings,*m_fix;
+    QWidget *m_search;
+    bool m_success=false;
 };
 }

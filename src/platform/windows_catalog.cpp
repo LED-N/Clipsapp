@@ -1,11 +1,15 @@
 #include "source_catalog.h"
+#include "core/i18n.h"
+#include "windows_com.h"
 #include "windows_monitors.h"
+#include "windows_process.h"
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QScreen>
 #include <QSet>
 #include <windows.h>
+#include <dwmapi.h>
 #include <initguid.h>
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
@@ -17,27 +21,13 @@
 
 namespace clipsapp {
 namespace {
-template<typename T> struct ComObject {
-    T* value = nullptr;
-    ~ComObject() { if (value) value->Release(); }
-    T** address() { return &value; }
-    T* operator->() const { return value; }
-};
-QString processPath(DWORD pid) {
-    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!handle) return {};
-    wchar_t buffer[32768]; DWORD size = 32768;
-    const bool ok = QueryFullProcessImageNameW(handle, 0, buffer, &size);
-    CloseHandle(handle);
-    return ok ? QString::fromWCharArray(buffer, static_cast<int>(size)) : QString{};
-}
 SourceTarget deviceTarget(IMMDevice* device) {
     LPWSTR id = nullptr;
     if (FAILED(device->GetId(&id))) return {};
     SourceTarget target {QString::fromWCharArray(id), {}};
     CoTaskMemFree(id);
-    ComObject<IPropertyStore> properties;
-    if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, properties.address()))) {
+    Com<IPropertyStore> properties;
+    if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, properties.out()))) {
         PROPVARIANT name; PropVariantInit(&name);
         if (SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &name)) && name.vt == VT_LPWSTR) target.label = QString::fromWCharArray(name.pwszVal);
         PropVariantClear(&name);
@@ -52,11 +42,17 @@ BOOL CALLBACK collectWindow(HWND hwnd, LPARAM argument) {
     RECT rect; if (!GetWindowRect(hwnd, &rect) || rect.right - rect.left < 64 || rect.bottom - rect.top < 64) return TRUE;
     const auto path = processPath(pid);
     if (path.isEmpty()) return TRUE;
-    wchar_t title[1024]; const int length = GetWindowTextW(hwnd, title, 1024);
+    DWORD cloaked=0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd,DWMWA_CLOAKED,&cloaked,sizeof(cloaked))) && cloaked) return TRUE;
+    // Use the full title: the capture resolver matches the exact caption.
+    std::wstring title(size_t(GetWindowTextLengthW(hwnd))+1,L'\0');
+    const int length = GetWindowTextW(hwnd,title.data(),int(title.size()));
     if (length == 0) return TRUE;
-    const auto name = QString::fromWCharArray(title, length);
+    const auto name = QString::fromWCharArray(title.data(), length);
     auto* list = reinterpret_cast<QList<SourceTarget>*>(argument);
-    list->append({"window:" + path.toCaseFolded() + "|" + name, name + " · " + QFileInfo(path).fileName()});
+    const auto id="window:" + path.toCaseFolded() + "|" + name;
+    rememberVideoWindow(id,quintptr(hwnd),pid);
+    list->append({id, name + " · " + QFileInfo(path).fileName()});
     return TRUE;
 }
 }
@@ -67,34 +63,34 @@ SourceCatalog SourceCatalog::discover() {
     EnumWindows(collectWindow, reinterpret_cast<LPARAM>(&catalog.videoTargets));
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool uninitialize = SUCCEEDED(init);
-    if (FAILED(init) && init != RPC_E_CHANGED_MODE) { catalog.notes << QStringLiteral("Les périphériques audio ne peuvent pas être interrogés."); return catalog; }
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) { catalog.notes << trText("Les périphériques audio ne peuvent pas être interrogés."); return catalog; }
     {
-        ComObject<IMMDeviceEnumerator> enumerator;
-        if (FAILED(CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator, reinterpret_cast<void**>(enumerator.address())))) {
-            catalog.notes << QStringLiteral("La liste des périphériques audio est indisponible.");
+        Com<IMMDeviceEnumerator> enumerator;
+        if (FAILED(CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator, reinterpret_cast<void**>(enumerator.out())))) {
+            catalog.notes << trText("La liste des périphériques audio est indisponible.");
         } else {
             QSet<QString> applications;
             for (const EDataFlow flow : {eCapture, eRender}) {
-                ComObject<IMMDeviceCollection> devices;
-                if (FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, devices.address()))) continue;
+                Com<IMMDeviceCollection> devices;
+                if (FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, devices.out()))) continue;
                 UINT count = 0; devices->GetCount(&count);
                 for (UINT index = 0; index < count; ++index) {
-                    ComObject<IMMDevice> device;
-                    if (FAILED(devices->Item(index, device.address()))) continue;
-                    const auto target = deviceTarget(device.value);
+                    Com<IMMDevice> device;
+                    if (FAILED(devices->Item(index, device.out()))) continue;
+                    const auto target = deviceTarget(device.p);
                     if (target.id.isEmpty()) continue;
                     if (flow == eCapture) { catalog.microphones.append(target); continue; }
                     catalog.outputs.append(target);
-                    ComObject<IAudioSessionManager2> manager;
-                    if (FAILED(device->Activate(IID_IAudioSessionManager2, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(manager.address())))) continue;
-                    ComObject<IAudioSessionEnumerator> sessions;
-                    if (FAILED(manager->GetSessionEnumerator(sessions.address()))) continue;
+                    Com<IAudioSessionManager2> manager;
+                    if (FAILED(device->Activate(IID_IAudioSessionManager2, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(manager.out())))) continue;
+                    Com<IAudioSessionEnumerator> sessions;
+                    if (FAILED(manager->GetSessionEnumerator(sessions.out()))) continue;
                     int sessionCount = 0; sessions->GetCount(&sessionCount);
                     for (int sessionIndex = 0; sessionIndex < sessionCount; ++sessionIndex) {
-                        ComObject<IAudioSessionControl> control;
-                        if (FAILED(sessions->GetSession(sessionIndex, control.address()))) continue;
-                        ComObject<IAudioSessionControl2> control2;
-                        if (FAILED(control->QueryInterface(IID_IAudioSessionControl2, reinterpret_cast<void**>(control2.address())))) continue;
+                        Com<IAudioSessionControl> control;
+                        if (FAILED(sessions->GetSession(sessionIndex, control.out()))) continue;
+                        Com<IAudioSessionControl2> control2;
+                        if (FAILED(control->QueryInterface(IID_IAudioSessionControl2, reinterpret_cast<void**>(control2.out())))) continue;
                         DWORD pid = 0;
                         if (FAILED(control2->GetProcessId(&pid)) || pid == 0 || pid == static_cast<DWORD>(QCoreApplication::applicationPid())) continue;
                         const auto path = processPath(pid); const auto identity = path.toCaseFolded();
@@ -120,6 +116,10 @@ SourceCatalog SourceCatalog::discover() {
         } while (Process32NextW(snapshot, &entry));
         CloseHandle(snapshot);
     }
+    std::sort(catalog.runningApplications.begin(),catalog.runningApplications.end(),[](const auto& a,const auto& b) {
+        const auto cmp=a.label.compare(b.label,Qt::CaseInsensitive);
+        return cmp?cmp<0:a.id<b.id;
+    });
     return catalog;
 }
 }

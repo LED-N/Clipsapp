@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
@@ -37,6 +37,9 @@ Install-TaskArchive 'https://download.qt.io/online/qtsdkrepository/windows_x86/d
 Install-TaskArchive 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/tools_cmake' 'qt.tools.cmake' '3.30.5-202502251255' 'windows64_x64_cmake_tools.7z' 'bin\cmake.exe'
 Install-TaskArchive 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/tools_ninja' 'qt.tools.ninja' '1.12.1-202502251256' 'ninja_win64.7z' 'ninja.exe'
 Install-TaskArchive 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6103/qt6_6103' 'qt.qt6.6103.win64_mingw' '6.10.3-0-202603310407' 'qtbase-Windows-Windows_11_24H2-Mingw-Windows-Windows_11_24H2-X86_64.7z' 'bin\Qt6Widgets.dll'
+Install-TaskArchive 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6103/qt6_6103' 'qt.qt6.6103.win64_mingw' '6.10.3-0-202603310407' 'qtdeclarative-Windows-Windows_11_24H2-Mingw-Windows-Windows_11_24H2-X86_64.7z' 'bin\Qt6Quick.dll'
+Install-TaskArchive 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6103/qt6_6103' 'qt.qt6.6103.win64_mingw' '6.10.3-0-202603310407' 'qtsvg-Windows-Windows_11_24H2-Mingw-Windows-Windows_11_24H2-X86_64.7z' 'bin\Qt6Svg.dll'
+Install-TaskArchive 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6103/qt6_6103' 'qt.qt6.6103.addons.qtshadertools.win64_mingw' '6.10.3-0-202603310407' 'qtshadertools-Windows-Windows_11_24H2-Mingw-Windows-Windows_11_24H2-X86_64.7z' 'bin\qsb.exe'
 $taskFfmpegVersion = 'ffmpeg-n9.0.2-24-gfd5d616c29-win64-lgpl-shared-9.0'
 $taskFfmpegCheck = Join-Path $taskToolsRoot "ffmpeg\$taskFfmpegVersion\include\libavcodec\avcodec.h"
 if (-not (Test-Path -LiteralPath $taskFfmpegCheck)) {
@@ -49,5 +52,14 @@ if (-not (Test-Path -LiteralPath $taskFfmpegCheck)) {
     if ((Get-FileHash -LiteralPath $taskFfmpegArchive -Algorithm SHA256).Hash -ne $taskFfmpegHash) { throw 'Vérification SHA-256 FFmpeg échouée.' }
     & $taskSevenZip x $taskFfmpegArchive ('-o' + (Join-Path $taskToolsRoot 'ffmpeg')) -y -bso0 -bsp0
     if ($LASTEXITCODE -ne 0) { throw 'Extraction FFmpeg impossible.' }
+}
+# DeepFilterNet: what reduces the noise of a track in the editor.
+$taskDenoiser = Join-Path $taskToolsRoot 'deep-filter\deep-filter.exe'
+$taskDenoiserHash = '75e11fa16445f560cb6b021521ddb89e89270d13b83089705d98776f58fd7915'
+if (-not (Test-Path -LiteralPath $taskDenoiser) -or (Get-FileHash -LiteralPath $taskDenoiser -Algorithm SHA256).Hash -ne $taskDenoiserHash) {
+    New-Item -ItemType Directory -Path (Split-Path -Parent $taskDenoiser) -Force | Out-Null
+    & $taskCurl --fail --location --silent --show-error --retry 2 --output $taskDenoiser 'https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/deep-filter-0.5.6-x86_64-pc-windows-msvc.exe'
+    if ($LASTEXITCODE -ne 0) { throw 'Téléchargement DeepFilterNet impossible.' }
+    if ((Get-FileHash -LiteralPath $taskDenoiser -Algorithm SHA256).Hash -ne $taskDenoiserHash) { Remove-Item -LiteralPath $taskDenoiser -Force; throw 'Vérification SHA-256 DeepFilterNet échouée.' }
 }
 Write-Output 'Outils prepares dans .tools ; aucun PATH systeme modifie.'

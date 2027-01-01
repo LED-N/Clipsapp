@@ -28,7 +28,8 @@ std::optional<UpdateInfo> parseRelease(const QByteArray& json, const QString& as
 // Only an archive of the repository's own releases, over HTTPS, is ever downloaded.
 bool trustedDownload(const QUrl& download, const QString& repository);
 
-// The application is a folder of files, without an installer: updating it is replacing them.
+// The portable and installed editions share a per-file update format. The
+// installed one also carries its uninstaller and updates its registration.
 // Windows lets a running program be renamed but not overwritten, so the files in use are set
 // aside in a folder of the installation, the new ones take their names, and the old ones are
 // removed at the next start. If anything fails halfway, every file goes back to its place.
@@ -39,7 +40,7 @@ QString stagedRoot(const QString& unpackedDirectory, const QString& executableNa
 bool applyUpdate(const QString& stagedDirectory, const QString& installDirectory, const QString& executableName, QString& error);
 // Removes what an update set aside, and the folders it left empty. Files still held by the version
 // that is closing stay until the next call.
-void clearUpdateLeftovers(const QString& installDirectory);
+void clearUpdateLeftovers(const QString& installDirectory,const QString& library={});
 // A copy made by the release scripts carries the list of its files: it alone follows the releases.
 bool publishedCopy(const QString& installDirectory);
 }

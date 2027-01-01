@@ -24,11 +24,11 @@ protected:
 };
 class Thumb final : public QWidget {
 public:
-    Thumb(ThumbnailCache* cache, const ClipEntry& clip) : m_cache(cache), m_path(clip.path), m_key(ThumbnailCache::keyFor(clip.path, clip.size, clip.modified)) { setFixedSize(64, 36); connect(cache, &ThumbnailCache::ready, this, qOverload<>(&QWidget::update)); }
+    Thumb(ThumbnailCache* cache, const ClipEntry& clip) : m_cache(cache), m_path(clip.path), m_key(ThumbnailCache::keyFor(clip.path, clip.size, clip.modified)) { setFixedSize(80, 45); connect(cache, &ThumbnailCache::ready, this, qOverload<>(&QWidget::update)); }
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this); painter.setRenderHint(QPainter::Antialiasing); QPainterPath rounded; rounded.addRoundedRect(rect(), 4, 4); painter.setClipPath(rounded); painter.fillRect(rect(), tk::raised);
-        const auto* preview = m_cache->preview(m_key); const auto* meta = m_cache->meta(m_key);
+        const auto* preview = m_cache->preview(m_key);
         if (!preview) m_cache->request(m_key, m_path);
         if (preview && !preview->image.isNull()) { painter.setRenderHint(QPainter::SmoothPixmapTransform); const auto shown = QSizeF(preview->image.size()).scaled(QSizeF(size()), Qt::KeepAspectRatio); painter.drawImage(QRectF((width() - shown.width()) / 2, (height() - shown.height()) / 2, shown.width(), shown.height()), preview->image); }
         else paintIcon(painter, QStringLiteral("film"), QRectF(width() / 2.0 - 8, height() / 2.0 - 8, 16, 16), tk::text3);
@@ -41,10 +41,15 @@ QString CompressorPage::limitName(qint64 bytes) { for (const auto& preset : pres
 CompressorPage::CompressorPage(ThumbnailCache* cache, CompressBatch* batch, QWidget* parent) : QWidget(parent), m_cache(cache), m_batch(batch) {
     setObjectName("compressor-page");
     auto* outer = new QVBoxLayout(this); outer->setContentsMargins(0, 0, 0, 0); outer->setSpacing(0);
-    auto* content = new QWidget; auto* layout = new QVBoxLayout(content); m_content = layout; layout->setContentsMargins(24, 20, 24, 24); layout->setSpacing(16);
+    auto* content = new QWidget; auto* layout = new QVBoxLayout(content); m_content = layout; layout->setContentsMargins(36, 34, 36, 24); layout->setSpacing(24);
     auto* scroll = new QScrollArea; scroll->setWidgetResizable(true); scroll->setFrameShape(QFrame::NoFrame); scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); scroll->setWidget(content); outer->addWidget(scroll);
-    auto* titles = new QVBoxLayout; titles->setSpacing(2); titles->addWidget(label(QStringLiteral("Compresseur"), "title"));
-    titles->addWidget(label(QStringLiteral("Allégez vos clips : gagnez de la place sans perte visible, ou visez la taille d'envoi de Discord."), "t2", true)); layout->addLayout(titles);
+    auto* titles=new QHBoxLayout;
+    auto* title=label("Compresseur","title");title->setFont(uiFont(32,QFont::Bold));
+    titles->addWidget(title,1);
+    m_goal=new Segmented;m_goal->setObjectName("compress-purpose");
+    m_goal->addOption("Stockage local");m_goal->addOption("Copie Discord");
+    m_goal->setCurrentIndex(0);m_goal->setMinimumWidth(330);
+    titles->addWidget(m_goal);layout->addLayout(titles);
 
     // A library compressing behind the window says where it is.
     auto* running = card(); m_running = running; running->setObjectName("compressor-running"); auto* runningLayout = new QHBoxLayout(running); runningLayout->setContentsMargins(14, 12, 14, 12); runningLayout->setSpacing(14);
@@ -56,23 +61,33 @@ CompressorPage::CompressorPage(ThumbnailCache* cache, CompressBatch* batch, QWid
     layout->addWidget(running); running->hide();
 
     auto* goals = new QHBoxLayout; goals->setSpacing(12);
-    const auto goalCard = [](const QString& iconName, const QColor& color, const QColor& soft, const QString& title, const QString& text, QVBoxLayout*& body) {
-        auto* frame = card(); auto* layout = new QVBoxLayout(frame); layout->setContentsMargins(18, 16, 18, 16); layout->setSpacing(10);
-        auto* head = new QHBoxLayout; head->setSpacing(12); head->addWidget(new IconBox(iconName, color, soft)); head->addWidget(label(title, "h2"), 1); layout->addLayout(head);
-        layout->addWidget(label(text, "t2", true)); body = layout; return frame;
-    };
-    QVBoxLayout* body;
-    auto* space = goalCard(QStringLiteral("compress"), tk::accent, tk::accentSoft, QStringLiteral("Gagner de la place"),
-        QStringLiteral("La vidéo est réencodée en HEVC ou en AV1, à qualité constante ; le son et ses pistes restent tels quels. Pour un clip, vous comparez avant et après."), body);
-    m_spaceFigures = monoLabel({}, 12, tk::text2); body->addWidget(m_spaceFigures); body->addStretch();
-    m_library = new Button(QStringLiteral("compress"), QStringLiteral("Compresser toute la bibliothèque…"), Button::Primary); m_library->setObjectName("compress-library"); body->addWidget(m_library, 0, Qt::AlignLeft);
-    body->addWidget(label(QStringLiteral("Ou sélectionnez des clips dans la bibliothèque, puis « Compresser »."), "small3", true));
-    auto* discord = goalCard(QStringLiteral("share"), tk::info, tk::infoSoft, QStringLiteral("Envoyer sur Discord"),
-        QStringLiteral("Une copie à la taille de votre limite, à glisser directement dans une conversation. Elle est temporaire : rien ne s'accumule sur le disque."), body);
-    m_discordFigures = monoLabel({}, 12, tk::text2); body->addWidget(m_discordFigures); body->addStretch();
-    m_limitButton = new Button(QString()); m_limitButton->setObjectName("compress-limit"); m_limitButton->setTrailingIcon(QStringLiteral("down")); m_limitButton->setSpread(true); body->addWidget(m_limitButton, 0, Qt::AlignLeft);
-    body->addWidget(label(QStringLiteral("La bibliothèque marque chaque clip « Prêt pour Discord » ou « Plus de … » selon cette limite."), "small3", true));
-    goals->addWidget(space, 1); goals->addWidget(discord, 1); layout->addLayout(goals);
+    auto* dashboard=card();
+    auto* panel=new QHBoxLayout(dashboard);
+    panel->setContentsMargins(20,22,20,22);panel->setSpacing(30);
+    auto* figures=new QVBoxLayout;
+    figures->addWidget(caption("Sélection"));
+    m_total=label({},"strong");m_total->setFont(uiFont(25,QFont::Bold));figures->addWidget(m_total);
+    m_volume=label({},"t2");figures->addWidget(m_volume);
+    panel->addLayout(figures);panel->addWidget(separator(true));
+    auto* meter=new QVBoxLayout;
+    meter->addWidget(caption("Part de la bibliothèque"));
+    m_occupied=new Bar(nullptr,14);meter->addWidget(m_occupied);
+    m_spaceFigures = label({}, "small"); m_discordFigures = label({}, "small");
+    m_library = new Button(QStringLiteral("compress"), QStringLiteral("Toute la bibliothèque…"), Button::Secondary); m_library->setObjectName("compress-library"); m_library->setToolTip(tip(QStringLiteral("Compresser toute la bibliothèque"), QStringLiteral("Chaque clip est réencodé sans perte visible, l'un après l'autre, en arrière-plan."), {}, {}, QStringLiteral("Pour quelques clips seulement : cochez-les dans la liste, ou dans la bibliothèque, puis « Compresser ».")));
+    m_limitButton = new Button(QString()); m_limitButton->setObjectName("compress-limit"); m_limitButton->setTrailingIcon(QStringLiteral("down")); m_limitButton->setSpread(true);
+    m_limitButton->setToolTip(tip(QStringLiteral("Limite d'envoi de Discord"), QStringLiteral("Le poids qu'un fichier ne doit pas dépasser pour partir dans Discord, selon votre abonnement."), {}, {}, QStringLiteral("La bibliothèque marque chaque clip prêt pour Discord, ou non, selon cette limite.")));
+    meter->addWidget(m_spaceFigures);meter->addWidget(m_discordFigures);panel->addLayout(meter,1);
+    auto* choices=new QVBoxLayout;choices->setSpacing(9);
+    choices->addWidget(m_library);choices->addWidget(m_limitButton);
+    m_process=new Button("compress","Compresser la sélection",Button::Primary,Button::Large);
+    m_process->setObjectName("compress-checked");
+    choices->addWidget(m_process);
+    panel->addLayout(choices);goals->addWidget(dashboard);layout->addLayout(goals);
+    connect(m_process,&QPushButton::clicked,this,[this]{
+        const auto files=checkedPaths();
+        if(!files.isEmpty()&&!m_busy)emit compressRequested(files,m_goal->currentIndex()==1?Discord:Space);
+    });
+    connect(m_goal,&Segmented::currentChanged,this,[this]{updateSelection();});
 
     m_oldCopies = new Banner(Banner::Info, QStringLiteral("folder")); m_oldCopies->setObjectName("compressor-old-copies"); m_oldCopies->hide(); layout->addWidget(m_oldCopies);
     auto* openOld = new Button(QStringLiteral("Ouvrir le dossier"), Button::Secondary, Button::Small); auto* deleteOld = new Button(QStringLiteral("trash"), QStringLiteral("Supprimer…"), Button::Danger, Button::Small); deleteOld->setObjectName("compressor-old-delete");
@@ -157,7 +172,7 @@ void CompressorPage::refreshHeaviest() {
     m_empty->setText(m_clips.isEmpty() ? QStringLiteral("Aucun clip dans la bibliothèque pour l'instant : les clips sauvegardés apparaîtront ici, les plus lourds en premier.") : QStringLiteral("Tous vos clips ont déjà été compressés par Clipsapp : il n'y a plus rien à proposer ici."));
     m_empty->setVisible(sorted.isEmpty()); m_heaviestHost->setVisible(!sorted.isEmpty());
     QString signature = QString::number(m_limit) + (m_busy ? "b" : ""); for (const auto& clip : sorted) signature += clip.path + QString::number(clip.size);
-    if (signature == m_heaviestSignature) return;
+    if (signature == m_heaviestSignature) {updateSelection();return;}
     m_heaviestSignature = signature;
     while (auto* child = m_heaviest->takeAt(0)) { if (child->widget()) { child->widget()->hide(); child->widget()->deleteLater(); } delete child; }
     m_shown.clear(); m_checks.clear(); for (const auto& clip : sorted) m_shown.append(clip.path);
@@ -166,14 +181,25 @@ void CompressorPage::refreshHeaviest() {
     for (int index = 0; index < sorted.size(); ++index) {
         const auto& clip = sorted[index];
         if (index) { auto* line = separator(); setThemedStyleSheet(line, QStringLiteral("background: {lineSoft};")); m_heaviest->addWidget(line); }
-        auto* row = new QWidget; row->setFixedHeight(56); row->setProperty("path", clip.path); row->setCursor(Qt::PointingHandCursor); row->installEventFilter(this);
+        auto* row = new QFrame; row->setFixedHeight(66); row->setProperty("path", clip.path); row->setCursor(Qt::PointingHandCursor); row->installEventFilter(this);
         auto* line = new QHBoxLayout(row); line->setContentsMargins(12, 0, 12, 0); line->setSpacing(12);
         auto* check = new Toggle({}, Toggle::Box); check->setObjectName(QStringLiteral("heaviest-check-%1").arg(index)); check->setChecked(m_checked.contains(clip.path)); line->addWidget(check); m_checks.append(check);
+        auto highlight=[row](bool checked){
+            setThemedStyleSheet(row,checked?"QFrame#compress-entry {background: {accentSoft};border-radius: 9px;}":"");
+        };
+        row->setObjectName("compress-entry");highlight(check->isChecked());
+        connect(check,&QCheckBox::toggled,row,highlight);
         connect(check, &QCheckBox::clicked, this, [this, path = clip.path](bool on) { auto paths = m_checked; if (on) paths.insert(path); else paths.remove(path); setChecked(paths); });
         line->addWidget(new Thumb(m_cache, clip));
         auto* texts = new QVBoxLayout; texts->setSpacing(0); texts->addStretch(); texts->addWidget(new ElideLabel(clip.name, "strong", Qt::ElideMiddle)); texts->addWidget(new ElideLabel(clip.game, "small")); texts->addStretch(); line->addLayout(texts, 1);
-        line->addWidget(monoLabel(formatBytes(clip.size), 12, tk::text));
-        const bool fits = clip.size <= m_limit; auto* fit = new Tag(fits ? QStringLiteral("Prêt pour Discord") : QStringLiteral("Plus de %1").arg(formatLimit(m_limit)), fits ? Tag::Ok : Tag::Neutral); line->addWidget(fit);
+        const bool fits = clip.size <= m_limit;
+        // The weight drawn against the heaviest of the list, then written; a tick when the clip passes in Discord as it is.
+        auto* weight = new Bar(nullptr, 4); weight->setFixedWidth(135); weight->setColors(check->isChecked()?tk::accent:tk::text3);connect(check,&QCheckBox::toggled,weight,[weight](bool on){weight->setColors(on?tk::accent:tk::text3);}); weight->setValue(sorted.first().size > 0 ? clip.size / double(sorted.first().size) : 0); line->addWidget(weight);
+        auto* bytes = label(formatBytes(clip.size)); bytes->setFont(uiFont(12)); bytes->setFixedWidth(62); bytes->setAlignment(Qt::AlignRight | Qt::AlignVCenter); line->addWidget(bytes);
+        auto* state = new QWidget; state->setFixedWidth(92); auto* stateRow = new QHBoxLayout(state); stateRow->setContentsMargins(0, 0, 0, 0);
+        if (fits) { auto* tick = new IconLabel(QStringLiteral("check"), tk::accent, 14); tick->setToolTip(QStringLiteral("Prêt pour Discord : sous la limite de %1").arg(formatLimit(m_limit))); stateRow->addWidget(tick); stateRow->addStretch(); }
+        else stateRow->addWidget(label(QStringLiteral("Plus de %1").arg(formatLimit(m_limit)), "small3"));
+        line->addWidget(state);
         auto* room = new Button(QStringLiteral("compress"), QStringLiteral("Gagner de la place"), Button::Secondary, Button::Small); room->setObjectName(QStringLiteral("compress-space-%1").arg(index)); room->setEnabled(!m_busy); line->addWidget(room);
         auto* share = new Button(QStringLiteral("share"), QString(), Button::Ghost, Button::Small); share->setToolTip(QStringLiteral("Compresser pour Discord")); share->setAccessibleName(share->toolTip()); share->setEnabled(!m_busy); line->addWidget(share);
         const auto path = clip.path;
@@ -190,11 +216,20 @@ void CompressorPage::setChecked(const QSet<QString>& paths) {
 }
 void CompressorPage::updateSelection() {
     const auto paths = checkedPaths(); qint64 bytes = 0; for (const auto& clip : m_clips) if (paths.contains(clip.path)) bytes += clip.size;
+    const bool discord=m_goal->currentIndex()==1;
+    qint64 total=0;for(const auto& clip:std::as_const(m_clips))total+=clip.size;
+    m_occupied->setValue(total?double(bytes)/total:0.);
+    m_total->setText(QString::number(paths.size())+(paths.size()==1?" clip":" clips"));
+    m_volume->setText(formatBytes(bytes)+" au total");
+    m_process->setEnabled(!paths.isEmpty()&&!m_busy);
+    m_process->setText(discord?"Créer une copie Discord":"Compresser la sélection");
+    m_library->setVisible(!discord);m_limitButton->setVisible(discord);
+    m_spaceFigures->setVisible(!discord);m_discordFigures->setVisible(discord);
     m_selectionTitle->setText(paths.size() > 1 ? QStringLiteral("%1 clips cochés").arg(paths.size()) : QStringLiteral("1 clip coché"));
     m_selectionDetail->setText(QStringLiteral("%1 à compresser").arg(formatBytes(bytes)));
     for (auto* action : m_selectionActions) action->setEnabled(!m_busy);
     if (const bool visible = !paths.isEmpty(); visible == m_selection->isHidden()) {
-        m_selection->setVisible(visible); m_content->setContentsMargins(24, 20, 24, visible ? 24 + 72 : 24);
+        m_selection->setVisible(visible); m_content->setContentsMargins(36,34,36,visible?96:24);
         if (visible) { placeSelection(); m_selection->raise(); }
         emit selectionBarVisible(visible);
     }

@@ -8,6 +8,9 @@ QString defaultConfigDirectory();
 // Versions up to 0.8.2 kept them one folder deeper, in "Clipsapp\Clipsapp". What is found there comes
 // up into this folder, without replacing anything already in it; the old folder goes once empty.
 void adoptEarlierSettings(const QString& earlier, const QString& directory);
+// Gives a folder of settings that has none those of another one, without what ties a copy to its system
+// (launch with the session, Start menu, automatic replay). True when it did.
+bool seedSettings(const QString& from, const QString& directory);
 class ConfigStore {
 public:
     explicit ConfigStore(QString directory);

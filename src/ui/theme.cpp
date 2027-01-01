@@ -1,4 +1,5 @@
 #include "theme.h"
+#include "core/i18n.h"
 #include "core/config.h"
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -19,7 +20,9 @@
 #include <QPainter>
 #include <QPalette>
 #include <QPointer>
+#include <QHelpEvent>
 #include <QStyle>
+#include <QToolTip>
 #include <QVariant>
 #include <QWidget>
 #include <cctype>
@@ -29,67 +32,12 @@ namespace clipsapp {
 namespace {
 struct IconData { const char* name; const char* path; };
 const IconData icons[] = {
-    {"clips", "M2.5 3.5h11v9h-11z M2.5 6.5h11 M6 3.5l-1.5 3 M9.5 3.5L8 6.5 M13 3.5l-1.5 3"},
-    {"share", "M8 10V2.5 M5 5.5l3-3 3 3 M3 9.5v4h10v-4"},
-    {"settings", "M2.5 4.5h6 M11.5 4.5h2 M2.5 11.5h2 M7.5 11.5h6 M10 3v3 M6 10v3"},
-    {"toggle", "M5.5 4.5h5a3.5 3.5 0 0 1 0 7h-5a3.5 3.5 0 0 1 0-7z M10.5 6a2 2 0 1 0 0 4a2 2 0 1 0 0-4z"},
-    {"save", "M8 2.5v7 M5 7l3 3 3-3 M2.5 10.5v3h11v-3"},
-    {"stop", "M4.5 4.5h7v7h-7z"},
-    {"rec", "M8 4.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z"},
-    {"play", "M5 3.2v9.6l7.5-4.8z"},
-    {"pause", "M5.5 3.5v9 M10.5 3.5v9"},
-    {"start", "M4 3.5v9 M12.5 3.5v9L6.5 8z"},
-    {"end", "M12 3.5v9 M3.5 3.5v9L9.5 8z"},
-    {"prev", "M10 4L6 8l4 4"},
-    {"next", "M6 4l4 4-4 4"},
-    {"search", "M7 11.5a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9z M10.5 10.5l3 3"},
-    {"sort", "M5 3v10 M2.5 10.5L5 13l2.5-2.5 M11 13V3 M8.5 5.5L11 3l2.5 2.5"},
-    {"down", "M4 6l4 4 4-4"},
-    {"up", "M4 10l4-4 4 4"},
-    {"check", "M3.5 8.5l3 3 6-6.5"},
-    {"cut", "M4.5 6a1.75 1.75 0 1 0 0-3.5 1.75 1.75 0 0 0 0 3.5z M4.5 13.5a1.75 1.75 0 1 0 0-3.5 1.75 1.75 0 0 0 0 3.5z M6 5.2l7.5 7.3 M6 10.8l7.5-7.3"},
-    {"more", "M3.5 8h.01 M8 8h.01 M12.5 8h.01"},
-    {"x", "M4 4l8 8 M12 4l-8 8"},
-    {"ok", "M8 14a6 6 0 1 0 0-12 6 6 0 0 0 0 12z M5.5 8.2l1.8 1.8 3.3-3.6"},
-    {"info", "M8 14a6 6 0 1 0 0-12 6 6 0 0 0 0 12z M8 7.5V11 M8 5h.01"},
-    {"err", "M8 14a6 6 0 1 0 0-12 6 6 0 0 0 0 12z M6 6l4 4 M10 6l-4 4"},
-    {"warn", "M8 2.2l6.3 11.3H1.7z M8 6.5v3 M8 11.6h.01"},
-    {"lock", "M4 7.5h8v6H4z M5.5 7.5V5a2.5 2.5 0 0 1 5 0v2.5"},
-    {"spark", "M8 1.5l1.6 4.9 4.9 1.6-4.9 1.6L8 14.5 6.4 9.6 1.5 8l4.9-1.6z"},
-    {"star","M8 2.2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.4l-3.6 1.9.7-4L2.2 6.5l4-.6z"},
-    {"tag", "M2.5 2.5h5l6 6-5 5-6-6z M5.5 5.5h.01"},
-    {"trash", "M2.5 4.5h11 M6 4.5V2.5h4v2 M4 4.5l.7 9h6.6l.7-9"},
-    {"folder", "M2 4.5v8h12v-6.5H8L6.5 4.5z"},
-    {"crop", "M4.5 1.5v10h10 M1.5 4.5h10v10"},
-    {"image", "M2.5 3h11v10h-11z M2.5 11l3.5-3.5 3 3 2-2 2.5 2.5 M10.5 5.5a1 1 0 1 0 0 2a1 1 0 1 0 0-2z"},
-    {"arrow", "M3.5 12.5l8.5-8.5 M6.5 3.5h5.5v5.5"},
-    {"rect", "M2.5 4h11v8h-11z"},
-    {"circle", "M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11z"},
-    {"camera", "M2 5h3l1.5-2h3L11 5h3v8H2z M8 6.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5z"},
-    {"mic", "M8 2a2 2 0 0 0-2 2v3.5a2 2 0 0 0 4 0V4a2 2 0 0 0-2-2z M4 7.5a4 4 0 0 0 8 0 M8 11.5v2.5"},
-    {"app", "M2 3.5h12v9H2z M2 6h12"},
-    {"apps", "M2.5 2.5h4.5v4.5H2.5z M9 2.5h4.5v4.5H9z M2.5 9h4.5v4.5H2.5z M9 9h4.5v4.5H9z"},
-    {"speaker", "M2.5 6v4h2.5l3.5 3V3L5 6z M11 5.5a3.5 3.5 0 0 1 0 5"},
-    {"muted", "M2.5 6v4h2.5l3.5 3V3L5 6z M11 6l3 4 M14 6l-3 4"},
-    {"phones", "M2.5 10V8a5.5 5.5 0 0 1 11 0v2 M2.5 10h2.5v3.5H2.5z M11 10h2.5v3.5H11z"},
-    {"monitor", "M2 2.5h12v8.5H2z M5.5 14h5 M8 11v3"},
-    {"window", "M2 3h12v10H2z M2 5.5h12 M4 4.25h.01 M5.5 4.25h.01"},
-    {"grip", "M6 4h.01 M10 4h.01 M6 8h.01 M10 8h.01 M6 12h.01 M10 12h.01"},
-    {"copy", "M5.5 5.5h8v8h-8z M10.5 5.5v-3h-8v8h3"},
-    {"back", "M13 8H3 M7 4L3 8l4 4"},
-    {"refresh", "M13.2 8A5.2 5.2 0 1 1 11.7 4.3 M13.2 2.5v2.8h-2.8"},
-    {"plus", "M8 3v10 M3 8h10"},
-    {"minus", "M3 8h10"},
-    {"undo", "M3 5.5h6.5a3.5 3.5 0 0 1 0 7H6 M5.5 3L3 5.5 5.5 8"},
-    {"film", "M2.5 2.5h11v11h-11z M5 2.5v11 M11 2.5v11 M2.5 5.5H5 M2.5 10.5H5 M11 5.5h2.5 M11 10.5h2.5"},
-    {"edit", "M10.5 2.5l3 3L6 13H3v-3z"},
-    {"open", "M9 2.5h4.5V7 M13.5 2.5L7.5 8.5 M11.5 9.5v4h-9v-9h4"},
-    {"expand", "M2.5 6V2.5H6 M10 2.5h3.5V6 M13.5 10v3.5H10 M6 13.5H2.5V10"},
-    {"compress", "M6 2.5V6H2.5 M10 2.5V6h3.5 M13.5 10H10v3.5 M2.5 10H6v3.5"},
-    {"eye","M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z M8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"},
+#include "panorama_icons.inc"
+    {"trim-start", "M7 2.5H4.5v11H7 M10.5 5v6"},
+    {"trim-end", "M9 2.5h2.5v11H9 M5.5 5v6"},
 };
 bool bold(const QString& name) { return name == QLatin1String("more") || name == QLatin1String("grip"); }
-bool filled(const QString& name) { return name == QLatin1String("play") || name == QLatin1String("starfill"); }
+bool filled(const QString& name) { return name == QLatin1String("play") || name == QLatin1String("starfill") || name == QLatin1String("flagfill"); }
 
 // SVG endpoint arc, approximated by one cubic per quarter turn at most.
 void arcTo(QPainterPath& path, QPointF from, double rx, double ry, double rotation, bool large, bool sweep, QPointF to) {
@@ -138,6 +86,7 @@ QPainterPath parsePath(const char* data) {
         case 'L': current = point(relative); path.lineTo(current); break;
         case 'H': { const double x = number(); current.setX(relative ? current.x() + x : x); path.lineTo(current); break; }
         case 'V': { const double y = number(); current.setY(relative ? current.y() + y : y); path.lineTo(current); break; }
+        case 'Q': { const auto cp = point(relative), end = point(relative); path.quadTo(cp,end); current=end; break; }
         case 'C': { const auto c1 = point(relative), c2 = point(relative), end = point(relative); path.cubicTo(c1, c2, end); control = c2; current = end; curve = true; break; }
         case 'S': { const auto c1 = hadCurve ? current * 2 - control : current; const auto c2 = point(relative), end = point(relative); path.cubicTo(c1, c2, end); control = c2; current = end; curve = true; break; }
         case 'A': { const double rx = number(), ry = number(), rotation = number(); const bool large = number() != 0, sweep = number() != 0; const auto end = point(relative); arcTo(path, current, rx, ry, rotation, large, sweep, end); current = end; break; }
@@ -153,7 +102,7 @@ const QPainterPath& iconPath(const QString& name) {
     auto it = cache.find(name);
     if (it == cache.end()) {
         QPainterPath path;
-        const auto lookup = name == QLatin1String("starfill") ? QStringLiteral("star") : name;
+        const auto lookup = name == QLatin1String("starfill") ? QStringLiteral("star") : name == QLatin1String("flagfill") ? QStringLiteral("flag") : name;
         for (const auto& entry : icons) if (lookup == QLatin1String(entry.name)) path = parsePath(entry.path);
         it = cache.insert(name, path);
     }
@@ -161,7 +110,7 @@ const QPainterPath& iconPath(const QString& name) {
 }
 }
 QColor tk::track(int index) {
-    static constexpr QColor colors[]{rgb(0x6FE3B4), rgb(0x86A8F5), rgb(0xCFA2F0), rgb(0xF0B97A), rgb(0xF28FB3), rgb(0x7BD4E6)};
+    static constexpr QColor colors[]{rgb(0x69E1BC), rgb(0x86A8F5), rgb(0xCFA2F0), rgb(0xF0B97A), rgb(0xF28FB3), rgb(0x7BD4E6)};
     return colors[((index % 6) + 6) % 6];
 }
 QFont uiFont(int pixels, int weight) {
@@ -174,9 +123,10 @@ QFont monoFont(int pixels, int weight) {
 void paintIcon(QPainter& painter, const QString& name, const QRectF& box, const QColor& color) {
     const auto& path = iconPath(name); if (path.isEmpty()) return;
     painter.save(); painter.setRenderHint(QPainter::Antialiasing);
-    const double scale = box.width() / 16.0; painter.translate(box.topLeft()); painter.scale(scale, scale);
+    const bool original=name.startsWith("trim-");
+    const double scale = box.width() / (original?16.:24.); painter.translate(box.topLeft()); painter.scale(scale, scale);
     if (filled(name)) { painter.setPen(Qt::NoPen); painter.setBrush(color); }
-    else { painter.setPen(QPen(color, bold(name) ? 2.4 : 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin)); painter.setBrush(Qt::NoBrush); }
+    else { painter.setPen(QPen(color, original ? 1.5 : bold(name) ? 2.5 : 1.85, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin)); painter.setBrush(Qt::NoBrush); }
     painter.drawPath(path); painter.restore();
 }
 QPixmap iconPixmap(const QString& name, const QColor& color, int size, qreal ratio) {
@@ -215,23 +165,29 @@ QColor tk::mix(const QColor& from, const QColor& to, double amount) {
     const auto blend = [amount](double a, double b) { return int(std::lround(a + (b - a) * amount)); };
     return QColor(blend(from.red(), to.red()), blend(from.green(), to.green()), blend(from.blue(), to.blue()));
 }
+namespace {
+// Old theme codes predate selectable backdrops. Keep them byte-for-byte
+// when the background color already identifies the correct design.
+int impliedBase(const QColor& color) {
+    if (color==tk::rgb(0x171326) || color==tk::rgb(0x120f1f)) return 1;
+    return color==tk::rgb(0x080f1e) ? 2 : 0;
+}
+}
 bool ThemeColors::operator==(const ThemeColors& other) const {
     return background == other.background && accent == other.accent && text == other.text && windowGradient == other.windowGradient && windowEnd == other.windowEnd
-        && accentGradient == other.accentGradient && accentEnd == other.accentEnd && angle == other.angle;
+        && accentGradient == other.accentGradient && accentEnd == other.accentEnd && angle == other.angle && base == other.base;
 }
 QList<ThemePreset> themePresets() {
     const auto theme = [](unsigned background, unsigned accent, unsigned text, unsigned windowEnd = 0, unsigned accentEnd = 0) {
-        ThemeColors colors; colors.background = tk::rgb(background); colors.accent = tk::rgb(accent); colors.text = tk::rgb(text);
+        ThemeColors colors; colors.background = tk::rgb(background); colors.base = impliedBase(colors.background); colors.accent = tk::rgb(accent); colors.text = tk::rgb(text);
         colors.windowGradient = windowEnd != 0; colors.windowEnd = windowEnd ? tk::rgb(windowEnd) : colors.background;
         colors.accentGradient = accentEnd != 0; colors.accentEnd = accentEnd ? tk::rgb(accentEnd) : colors.accent;
         return colors;
     };
     return {
         {QStringLiteral("clipsapp"), QStringLiteral("Clipsapp"), ThemeColors{}},
-        {QStringLiteral("violet"), QStringLiteral("Violet"), theme(0x0F0B17, 0xA98BFF, 0xEEEAF7, 0x1C1030, 0xD48BFF)},
-        {QStringLiteral("night"), QStringLiteral("Bleu nuit"), theme(0x090E18, 0x5EA8FF, 0xE8EEF8, 0x0E1A30)},
-        {QStringLiteral("amber"), QStringLiteral("Ambre"), theme(0x100D0A, 0xF5B24A, 0xF3EEE7, 0x1E150B, 0xF57E4A)},
-        {QStringLiteral("rose"), QStringLiteral("Rose"), theme(0x120B10, 0xFF7EB6, 0xF5EBF1, 0x22101C)},
+        {QStringLiteral("violet"), QStringLiteral("Violet"), theme(0x171326, 0xC2A5FF, 0xFAF5FF, 0x21182F, 0xFAAAD9)},
+        {QStringLiteral("night"), trText("Nuit"), theme(0x080F1E, 0x81BDFF, 0xEFF6FF, 0x0B172A, 0x83E1F3)},
     };
 }
 namespace {
@@ -240,10 +196,10 @@ void derive(const ThemeColors& colors) {
     using namespace tk;
     const QColor b = colors.background, a = colors.accent, t = colors.text;
     if (b == ThemeColors{}.background && a == ThemeColors{}.accent && t == ThemeColors{}.text) {
-        window = rgb(0x0C0E12); rail = rgb(0x101318); surface = rgb(0x14181E); raised = rgb(0x1A1F27); hover = rgb(0x212732); press = rgb(0x282F3B); field = rgb(0x0F1217); header = rgb(0x111419);
-        line = rgb(0x242A34); lineSoft = rgb(0x1E242C); lineStrong = rgb(0x323A47); lineHover = rgb(0x3B4553); control = rgb(0x4A5464); chip = rgb(0x1F242D); selected = rgb(0x262D38);
-        text = rgb(0xE9EDF3); text2 = rgb(0xA1AABA); text3 = rgb(0x8A94A5); textOff = rgb(0x566070); muted = rgb(0x7C8696);
-        accent = rgb(0x6FE3B4); accentHover = rgb(0x8BEBC4); accentPress = rgb(0x55CFA0); onAccent = rgb(0x05261A); accentSoft = rgb(0x12302A); accentLine = rgb(0x2F7A5F); liveBg = rgb(0x11251F); liveLine = rgb(0x1D3F33);
+        window = rgb(0x0F1418); rail = rgb(0x11181B); surface = rgb(0x192024); raised = rgb(0x20272C); hover = rgb(0x262F34); press = rgb(0x30383D); field = rgb(0x101619); header = rgb(0x141B1F);
+        line = rgb(0x283135); lineSoft = rgb(0x212A2E); lineStrong = rgb(0x364046); lineHover = rgb(0x404E54); control = rgb(0x4A5464); chip = rgb(0x1F242D); selected = rgb(0x262D38);
+        text = rgb(0xF2F7F6); text2 = rgb(0xC2CBCB); text3 = rgb(0x9CA9AC); textOff = rgb(0x566070); muted = rgb(0x7C8696);
+        accent = rgb(0x69E1BC); accentHover = rgb(0x8BEBC4); accentPress = rgb(0x55CFA0); onAccent = rgb(0x05261A); accentSoft = rgb(0x1C3834); accentLine = rgb(0x2F7A5F); liveBg = rgb(0x11251F); liveLine = rgb(0x1D3F33);
         accentOff = rgb(0x173229); onAccentOff = rgb(0x4F7A69); highlight = rgb(0x1D4A3B);
         warnSoft = rgb(0x352812); warnBg = rgb(0x241D10); warnLine = rgb(0x4D3B1C); warnText = rgb(0xE9D3B0);
         dangerSoft = rgb(0x3A1C1F); dangerBg = rgb(0x2A171A); dangerLine = rgb(0x5A2A30); infoSoft = rgb(0x1A2640); infoLine = rgb(0x2B3D63);
@@ -283,6 +239,11 @@ QList<std::pair<QString, QString>> themeTokens() {
         {"dangerBg", dangerBg}, {"dangerLine", dangerLine}, {"dangerSoft", dangerSoft}, {"danger", danger}, {"infoSoft", infoSoft}, {"infoLine", infoLine}, {"info", info},
         {"muted", muted}, {"chip", chip}, {"hover", hover}, {"press", press}};
     QList<std::pair<QString, QString>> tokens{{QStringLiteral("{ground}"), ground}, {QStringLiteral("{veil}"), veil}};
+    // Single opaque fill. Respect a user-defined background gradient.
+    const auto panoramaGround=windowGradient?ground:QStringLiteral(
+        "qradialgradient(cx:0.31,cy:0.02,radius:0.65,fx:0.31,fy:0.02,stop:0 %1,stop:1 %2)")
+        .arg(mix(window,accent,.072).name(),window.name());
+    tokens.append({QStringLiteral("{studioGround}"),panoramaGround});
     for (const auto& [name, color] : colors) tokens.append({QStringLiteral("{%1}").arg(QLatin1String(name)), color.name()});
     std::stable_sort(tokens.begin(), tokens.end(), [](const auto& left, const auto& right) { return left.first.size() > right.first.size(); });
     return tokens;
@@ -291,8 +252,10 @@ QString styleSheet() {
     QString sheet = QStringLiteral(R"(
         QWidget { color: {text}; }
         QWidget:disabled { color: {textOff}; }
-        QMainWindow, QDialog { background: {ground}; }
-        QToolTip { background: {raised}; color: {text}; border: 1px solid {lineStrong}; padding: 7px 10px; }
+        QMainWindow { background: {studioGround}; }
+        QDialog { background: {ground}; }
+        QWidget#settings-nav { background: {header}; }
+        QToolTip { background: {raised}; color: {text}; border: 1px solid {lineStrong}; border-radius: 9px; padding: 10px 13px; font-size: 12px; }
         QLabel { background: transparent; }
         QLabel[role="t2"] { color: {text2}; }
         QLabel[role="t3"] { color: {text3}; }
@@ -302,20 +265,22 @@ QString styleSheet() {
         QLabel[role="warn"] { color: {warn}; }
         QLabel[role="warnText"] { color: {warnText}; }
         QLabel:disabled { color: {textOff}; }
-        QFrame[card="true"] { background: {surface}; border: 1px solid {line}; border-radius: 8px; }
+        QFrame[card="true"] { background: {surface}; border: 1px solid {line}; border-radius: 16px; }
         QFrame[card="well"] { background: {field}; border: 1px solid {line}; border-radius: 8px; }
         QFrame[card="panel"] { background: {header}; border: 1px solid {line}; border-radius: 8px; }
-        QFrame[card="bar"] { background: {raised}; border: 1px solid {lineHover}; border-radius: 10px; }
+        QFrame[card="bar"] { background: {raised}; border: 1px solid {lineHover}; border-radius: 12px; }
         QFrame[banner="ok"] { background: {liveBg}; border: 1px solid {liveLine}; border-radius: 8px; }
         QFrame[banner="info"] { background: {infoSoft}; border: 1px solid {infoLine}; border-radius: 8px; }
         QFrame[banner="warn"] { background: {warnBg}; border: 1px solid {warnLine}; border-radius: 8px; }
         QFrame[banner="err"] { background: {dangerBg}; border: 1px solid {dangerLine}; border-radius: 8px; }
         QFrame[line="h"] { background: {line}; border: none; max-height: 1px; min-height: 1px; }
         QFrame[line="v"] { background: {line}; border: none; max-width: 1px; min-width: 1px; }
-        QFrame#strip { background: {rail}; border: none; border-bottom: 1px solid {line}; }
-        QFrame#sidebar { background: {rail}; border: none; border-right: 1px solid {line}; }
+        QSplitter#library-split::handle { background: transparent; }
+        QSplitter#library-split::handle:hover { background: {accent}; }
+        QFrame#strip { background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 {header},stop:0.6 {rail},stop:1 {window}); border: none; border-bottom: 1px solid {line}; }
+        QFrame#sidebar { background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {header},stop:0.6 {window},stop:1 {field}); border: none; border-right: 1px solid {line}; }
         QFrame#savebar { background: {surface}; border: none; border-top: 1px solid {lineHover}; }
-        QLineEdit, QComboBox, QAbstractSpinBox { background: {field}; border: 1px solid {lineStrong}; border-radius: 6px; padding: 0 10px; min-height: 30px; selection-background-color: {highlight}; selection-color: {text}; }
+        QLineEdit, QComboBox, QAbstractSpinBox { background: {field}; border: 1px solid {lineStrong}; border-radius: 10px; padding: 0 10px; min-height: 30px; selection-background-color: {highlight}; selection-color: {text}; }
         QLineEdit:hover, QComboBox:hover, QAbstractSpinBox:hover { border-color: {control}; }
         QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus { border: 2px solid {accent}; padding: 0 9px; }
         QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled { background: {header}; border-color: {lineSoft}; color: {textOff}; }
@@ -384,6 +349,7 @@ ThemeColors themeFromSettings(const ThemeSettings& settings) {
     colors.background = read(settings.background, colors.background); colors.accent = read(settings.accent, colors.accent); colors.text = read(settings.text, colors.text);
     colors.windowEnd = read(settings.windowEnd, colors.background); colors.accentEnd = read(settings.accentEnd, colors.accent);
     colors.windowGradient = settings.windowGradient; colors.accentGradient = settings.accentGradient; colors.angle = settings.angle;
+    colors.base = settings.base>=0 && settings.base<=2 ? settings.base : impliedBase(colors.background);
     return darkTheme(colors);
 }
 ThemeSettings themeSettings(const ThemeColors& colors) {
@@ -391,6 +357,7 @@ ThemeSettings themeSettings(const ThemeColors& colors) {
     const auto name = [](const QColor& color) { return color.name().toUpper(); };
     settings.background = name(colors.background); settings.accent = name(colors.accent); settings.text = name(colors.text);
     settings.windowGradient = colors.windowGradient; settings.accentGradient = colors.accentGradient; settings.angle = colors.angle;
+    if (colors.base!=impliedBase(colors.background)) settings.base=colors.base;
     if (colors.windowGradient) settings.windowEnd = name(colors.windowEnd);
     if (colors.accentGradient) settings.accentEnd = name(colors.accentEnd);
     return settings;
@@ -399,17 +366,28 @@ ThemeSettings themeSettings(const ThemeColors& colors) {
 // each gradient ("0" without one), and the angle of the background's. One word, which survives a chat.
 QString themeCode(const ThemeColors& colors) {
     const auto hex = [](const QColor& color) { return color.name().mid(1).toUpper(); };
-    return QStringLiteral("clipsapp-theme-%1-%2-%3-%4-%5-%6").arg(hex(colors.background), hex(colors.accent), hex(colors.text),
+    auto code = QStringLiteral("clipsapp-theme-%1-%2-%3-%4-%5-%6").arg(hex(colors.background), hex(colors.accent), hex(colors.text),
         colors.windowGradient ? hex(colors.windowEnd) : QStringLiteral("0"), colors.accentGradient ? hex(colors.accentEnd) : QStringLiteral("0")).arg(colors.angle);
+    if (colors.base!=impliedBase(colors.background)) code+=QStringLiteral("-S%1").arg(colors.base);
+    return code;
 }
 bool readThemeCode(const QString& text, ThemeColors& colors) {
-    static const QRegularExpression code(QStringLiteral("clipsapp-theme-([0-9a-f]{6})-([0-9a-f]{6})-([0-9a-f]{6})-([0-9a-f]{6}|0)-([0-9a-f]{6}|0)-(\\d{1,3})"), QRegularExpression::CaseInsensitiveOption);
+    // Panorama 05 places the accent gradient first. Native codes also carry
+    // the direction of the background gradient and remain lossless.
+    static const QRegularExpression compact(QStringLiteral("^CLIPS1-([012])-([0-9a-f]{6})-([0-9a-f]{6})-([0-9a-f]{6})-([0-9a-f]{6}|0)-([0-9a-f]{6}|0)$"),QRegularExpression::CaseInsensitiveOption);
+    if(const auto match=compact.match(text.trimmed());match.hasMatch()){
+        const auto expanded=QStringLiteral("clipsapp-theme-%1-%2-%3-%4-%5-%6-S%7").arg(
+            match.captured(2),match.captured(3),match.captured(4),match.captured(6),match.captured(5)).arg(ThemeColors{}.angle).arg(match.captured(1));
+        return readThemeCode(expanded,colors);
+    }
+    static const QRegularExpression code(QStringLiteral("clipsapp-theme-([0-9a-f]{6})-([0-9a-f]{6})-([0-9a-f]{6})-([0-9a-f]{6}|0)-([0-9a-f]{6}|0)-(\\d{1,3})(?:-S([012]))?"), QRegularExpression::CaseInsensitiveOption);
     const auto match = code.match(text); if (!match.hasMatch()) return false;
     ThemeColors read; const auto color = [&match](int index) { return QColor(QLatin1Char('#') + match.captured(index)); };
     read.background = color(1); read.accent = color(2); read.text = color(3);
     read.windowGradient = match.captured(4) != QLatin1String("0"); read.windowEnd = read.windowGradient ? color(4) : read.background;
     read.accentGradient = match.captured(5) != QLatin1String("0"); read.accentEnd = read.accentGradient ? color(5) : read.accent;
     read.angle = match.captured(6).toInt() % 360;
+    read.base = match.capturedStart(7)>=0 ? match.captured(7).toInt() : impliedBase(read.background);
     colors = darkTheme(read); return true;
 }
 QString writeThemeIcon(const QString& directory) {
@@ -436,6 +414,12 @@ QString writeThemeIcon(const QString& directory) {
     const auto path = folder.filePath(QStringLiteral("Clipsapp-%1.ico").arg(QString::fromLatin1(QCryptographicHash::hash(themeCode(ThemeColors{tk::window, tk::accent, tk::text, tk::windowGradient, tk::windowEnd, tk::accentGradient, tk::accentEnd, tk::gradientAngle}).toUtf8(), QCryptographicHash::Sha1).toHex().left(10))));
     QFile file(path); if (!folder.mkpath(QStringLiteral(".")) || !file.open(QIODevice::WriteOnly) || file.write(ico) != ico.size()) return {};
     return path;
+}
+void applyShellPalette(const ThemeColors& colors) {
+    // Native dialogs, the application icon and the tray share the saved colors.
+    // QML controls have their own palette, focus rules and tooltip host.
+    derive(colors);
+    if (auto* app=qobject_cast<QApplication*>(QCoreApplication::instance())) applyPalette(*app);
 }
 void applyColors(const ThemeColors& colors) {
     // Writing the style sheet again draws every window again: only when the theme changes.
@@ -482,8 +466,57 @@ protected:
     }
 };
 }
+namespace {
+QString escaped(const QString& text) { return text.toHtmlEscaped(); }
+// The keys of a shortcut, each on its own cap: « Ctrl + Z », « Ctrl Alt F10 », or one key whose name is two words.
+QString keyCaps(const QString& keys) {
+    static const QRegularExpression modifiers(QStringLiteral("^(Ctrl|Alt|Maj|Shift|Win)( (Ctrl|Alt|Maj|Shift|Win))* \\S+$"));
+    const auto parts = keys.contains(QLatin1Char('+')) && keys.size() > 1 ? keys.split(QRegularExpression(QStringLiteral("\\s*\\+\\s*")), Qt::SkipEmptyParts) : modifiers.match(keys).hasMatch() ? keys.split(QLatin1Char(' '), Qt::SkipEmptyParts) : QStringList{keys};
+    QString html; for (const auto& key : parts) html += QStringLiteral("&nbsp;<span style='background-color:{press}; color:{text}; font-size:11px; font-weight:600'>&nbsp;%1&nbsp;</span>").arg(escaped(key.trimmed()));
+    return html;
+}
+// Shows every tip in the shape of tip(), whatever the widget was given.
+class TipFilter final : public QObject {
+public:
+    using QObject::QObject;
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() != QEvent::ToolTip || !watched->isWidgetType()) return false;
+        auto* widget = static_cast<QWidget*>(watched); const auto text = widget->toolTip(); if (text.isEmpty()) return false;
+        QToolTip::showText(static_cast<QHelpEvent*>(event)->globalPos(), shownTip(text), widget); return true;
+    }
+};
+}
+QString tip(const QString& title, const QString& text, const QList<TipLine>& lines, const QString& keys, const QString& note) {
+    QString html; bool first = true;
+    const auto margin = [&first](int px) { const auto top = first ? 0 : px; first = false; return top; };
+    if (!title.isEmpty() || !keys.isEmpty()) html += QStringLiteral("<p style='margin:%1px 0 0 0; white-space:nowrap'><span style='font-weight:600'>%2</span>%3</p>").arg(margin(0)).arg(escaped(title), keys.isEmpty() ? QString() : QStringLiteral("&nbsp;") + keyCaps(keys));
+    if (!text.isEmpty()) html += QStringLiteral("<p style='margin:%1px 0 0 0; color:{text2}'>%2</p>").arg(margin(5)).arg(escaped(text));
+    if (!lines.isEmpty()) {
+        // Each value on its line: its name, which never breaks, then what it does. A long line is given a width to fold in.
+        int longest = 0; for (const auto& line : lines) longest = std::max<int>(longest, int(line.name.size() + line.text.size()));
+        html += QStringLiteral("<table cellspacing='0' cellpadding='0' style='margin-top:%1px'%2>").arg(margin(7)).arg(longest > 58 ? QStringLiteral(" width='400'") : QString());
+        for (const auto& line : lines) html += QStringLiteral("<tr><td style='padding:2px 14px 2px 0'><b>%1</b></td><td style='padding:2px 0 2px 0; color:{text2}'>%2</td></tr>").arg(escaped(line.name).replace(QLatin1Char(' '), QStringLiteral("&nbsp;")), escaped(line.text));
+        html += QStringLiteral("</table>");
+    }
+    if (!note.isEmpty()) html += QStringLiteral("<p style='margin:%1px 0 0 0; color:{text3}'>%2</p>").arg(margin(7)).arg(escaped(note));
+    // A name and its key stay on one line. A sentence without values under it is given a width of its own to fold in:
+    // left to itself, the tip would fold it into a narrow column.
+    const int longest = int(std::max(text.size(), note.size()));
+    if (lines.isEmpty() && longest > 40) html = QStringLiteral("<table cellspacing='0' cellpadding='0' width='%1'><tr><td>%2</td></tr></table>").arg(std::min(380, longest * 6 + 12)).arg(html);
+    return QStringLiteral("<qt>") + html + QStringLiteral("</qt>");
+}
+QString shownTip(const QString& text) {
+    if (text.startsWith(QLatin1Char('<'))) return themed(text);
+    // « Nom (Touche) »: what stands between the brackets at the end is a key when it is short.
+    static const QRegularExpression keyed(QStringLiteral("^(.+) \\(([^()]{1,20})\\)$"));
+    if (const auto match = keyed.match(text); match.hasMatch() && !text.contains(QLatin1Char('\n'))) return themed(tip(match.captured(1), {}, {}, match.captured(2)));
+    // A few words are a name; a sentence is read as one.
+    return themed(text.size() <= 44 && !text.contains(QLatin1Char('\n')) ? tip(text) : tip({}, text));
+}
 void applyTheme(QApplication& application) {
     static QPointer<QObject> mouseOnly; if (!mouseOnly) { mouseOnly = new MouseOnlyButtons(&application); application.installEventFilter(mouseOnly); }
+    static QPointer<QObject> tips; if (!tips) { tips = new TipFilter(&application); application.installEventFilter(tips); }
     application.setStyle("Fusion");
     QFont font;
 #ifdef Q_OS_WIN

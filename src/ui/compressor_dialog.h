@@ -10,7 +10,6 @@ class QDoubleSpinBox;
 class QTemporaryDir;
 class QVBoxLayout;
 namespace clipsapp {
-class CompareView;
 class ThumbnailCache;
 // One dialog for every compression. First what for: to save room, the picture kept, or to send a
 // copy on Discord, at the size of its limits. Then the work, and what it gives:
@@ -43,13 +42,13 @@ signals:
     void copyRequested(const QStringList& paths);
     void volumeChanged(int percent);
 private:
-    enum Stage { Options, DiscordWork, SpaceWork, Compare, SpaceBatch };
+    enum Stage { Options, DiscordWork, SpaceWork, ResultSummary, SpaceBatch };
     void buildOptions();
     QWidget* buildSpaceOptions();
     QWidget* buildDiscordOptions();
     void buildDiscordWork();
     void buildSpaceWork();
-    void buildCompare();
+    void buildResultSummary();
     void buildBatch();
     void chooseGoal(Goal goal);
     void showStage(Stage stage);
@@ -79,7 +78,7 @@ private:
     QVBoxLayout* m_jobs; QWidget* m_jobScroll = nullptr; QList<QWidget*> m_jobRows; int m_jobBatch = -1; QWidget* m_dragAll;
     // One clip saving room, then its comparison.
     IconBox* m_workMark; QWidget* m_workProgress; QLabel* m_workPercent; QLabel* m_workEta; QLabel* m_workStage; Bar* m_workBar;
-    CompareView* m_compare = nullptr; Button* m_keep = nullptr; Button* m_replace = nullptr;
+    QLabel* m_gain = nullptr; Button* m_keep = nullptr; Button* m_replace = nullptr;
     // Several clips, or the library.
     ElideLabel* m_batchName; ElideLabel* m_batchStage; QLabel* m_batchFigures; Bar* m_batchBar; QVBoxLayout* m_batchRows; QWidget* m_batchScroll; int m_batchShown = 0;
     Button* m_stop; Button* m_background; Button* m_close; Button* m_details;

@@ -4,6 +4,7 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <optional>
 
 namespace clipsapp {
 enum class SourceKind { Microphone, Application, Output, ApplicationMix };
@@ -21,6 +22,9 @@ struct AudioSource {
     bool enabled = true;
     QStringList excludedApplications;
     bool excludeSeparateApplications = true;
+    // Application sources inherit the mix setting unless a specific choice
+    // is made in the source drawer. Explicit exclusions on the mix still win.
+    std::optional<bool> excludeFromMix;
 };
 struct VideoSettings {
     QString targetId;
@@ -66,19 +70,32 @@ struct ThemeSettings {
     QString background, accent, text, windowEnd, accentEnd;
     bool windowGradient = false, accentGradient = false;
     int angle = 135;
+    // Legacy profiles derive the backdrop from the original palette.
+    int base = -1;
     bool operator==(const ThemeSettings& other) const {
         return background == other.background && accent == other.accent && text == other.text && windowEnd == other.windowEnd && accentEnd == other.accentEnd
-            && windowGradient == other.windowGradient && accentGradient == other.accentGradient && angle == other.angle;
+            && windowGradient == other.windowGradient && accentGradient == other.accentGradient && angle == other.angle && base == other.base;
     }
     bool operator!=(const ThemeSettings& other) const { return !(*this == other); }
 };
+// A pair is stored atomically, including explicit clears. Bare model keys can
+// be set before the controller is plugged in. Hardware IDs take precedence.
+struct PadButtons {
+    int replay = 0, screenshot = 0;
+    bool operator==(const PadButtons& rhs) const { return replay==rhs.replay && screenshot==rhs.screenshot; }
+    static int supported(const QString& model);
+    static bool validId(const QString& id);
+    static constexpr int commonMask=0x3f3ff, sonyMask=0x1c0000, steamMask=0x1fe00000;
+};
+using PadBindings = QMap<QString,PadButtons>;
+PadButtons resolvePad(const QString& id,const PadBindings& bindings,PadButtons legacy);
 struct AppConfig {
     QString libraryPath;
     QString activeProfileId;
     QList<RecordingProfile> profiles;
-    bool clipSavedSound = true, clipSavedNotification = true;
+    bool clipSavedSound = true, clipSavedNotification = true, studioNotification = true;
     // Which sound a saved clip makes, and how loud, from 0 to 100: 50 is the level of the earlier versions.
-    QString clipSavedSoundId = "duo";
+    QString clipSavedSoundId = "Clip";
     int clipSavedSoundVolume = 50;
     qint64 discordLimitBytes = 20000000;
     QString discordCodec = "h264";
@@ -86,10 +103,27 @@ struct AppConfig {
     // The compression that saves room, as last chosen: its level (0 to 2) and the processor's AV1 rather than the card's HEVC.
     int compressLevel = 0;
     bool compressProcessor = false;
+    // The export of the editor lightens the video (ClipExportOptions::lighten), as last chosen there.
+    bool editorLighten = false;
+    // Profiles created before language selection keep their existing French UI.
+    QString language = "fr";
+    bool removeAfterExport = false;
+    QStringList shortcutOrder, gameOrder;
+    // How each library is shown, as last chosen there: large thumbnails ("grid") or a list ("list").
+    QString clipsView = "grid", screenshotsView = "grid";
     // Listening level of the full-screen player, in percent. It changes nothing in the clips.
     int playbackVolume = 100;
     // Ask GitHub at launch whether a newer version was published.
     bool checkUpdates = true;
+    // Opt-in. Older profiles with checkUpdates enabled only receive an alert.
+    bool installUpdatesOnExit = false;
+    QString updateMode() const {
+        return !checkUpdates ? QStringLiteral("manual") : installUpdatesOnExit ? QStringLiteral("auto") : QStringLiteral("notify");
+    }
+    void setUpdateMode(const QString& mode) {
+        if (mode!="manual" && mode!="notify" && mode!="auto") return;
+        checkUpdates=mode!="manual"; installUpdatesOnExit=mode=="auto";
+    }
     // Closing the window keeps the application, and its replay, behind the notification area.
     // The first time, a notification says where it went.
     bool closeToTray = true, trayNoticeShown = false;
@@ -117,16 +151,36 @@ struct AppConfig {
     // Screenshots: the shortcut that takes one of the captured screen, whether the replay runs or
     // not, and the sound it makes.
     QString screenshotHotkey = "Ctrl+Alt+F11";
+    QString regionHotkey = "Print";
+    int screenshotButtons = 0;
+    int motion = 0;
+    QStringList savedThemes;
+    bool stopSound = true;
+    QString stopSoundId = "Fin";
+    int stopSoundVolume = 50;
+    // Keep the old global fields as read-compatible defaults for old installs.
+    int replayButtons = 0;
+    PadBindings padBindings;
+    QString preferredPad;
+    bool attachPad(const QString& id);
+    PadButtons padButtons(const QString& id) const {
+        return resolvePad(id,padBindings,{replayButtons,screenshotButtons});
+    }
+    bool screenshotToClipboard = true;
+    bool permanentDelete = false;
     bool screenshotSound = true;
-    QString screenshotSoundId = "shutter";
+    QString screenshotSoundId = "Capture";
     int screenshotSoundVolume = 50;
     // The shortcut that starts a recording, and stops it: one key for both, whatever the replay does.
-    // Then the sound it makes: once as it starts, twice as it ends.
+    // The start and stop each have a separate cue.
     QString recordHotkey = "Ctrl+Alt+F9";
     bool recordSound = true;
-    QString recordSoundId = "beep";
+    QString recordSoundId = "Nacre";
     int recordSoundVolume = 50;
     ThemeSettings theme;
+    // The shortcut that sets a bookmark while the replay or a recording runs. The moment is
+    // flagged on the timeline of the clip, or of the recording, that holds it. Clipsapp neither keeps nor reads it.
+    QString bookmarkHotkey = "Ctrl+Alt+F8";
     static AppConfig defaults();
     RecordingProfile* activeProfile();
     const RecordingProfile* activeProfile() const;
@@ -154,4 +208,3 @@ constexpr double diskBufferMemoryShare = 0.10;
 constexpr double diskBufferMemoryCeilingMiB = 2048;
 bool suggestsDiskBuffer(const RecordingProfile& profile, qint64 physicalMemoryBytes);
 }
-
